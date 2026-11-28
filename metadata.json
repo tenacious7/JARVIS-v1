@@ -1,0 +1,6 @@
+{
+  "name": "Jarvis — Local-First Personal AI Assistant",
+  "description": "Phase 1 foundation for Jarvis, a modular local-first Windows AI assistant powered by Ollama, Qwen, MCP tools, SQLite memory, and optional local voice interfaces.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

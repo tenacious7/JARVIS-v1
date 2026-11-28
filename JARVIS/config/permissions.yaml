@@ -1,0 +1,26 @@
+# JARVIS — Security & Tool Permission Policy
+# Default-deny for arbitrary shell execution and system-modifying actions.
+
+security:
+  allow_arbitrary_shell: false
+  allow_process_termination: false
+  allow_system_settings_change: false
+  require_admin_privileges: false
+  max_tool_argument_length: 2048
+
+# Permission tiers:
+#   read_only             -> Allowed automatically after input validation
+#   requires_confirmation -> Blocked unless explicit user approval is granted
+#   forbidden             -> Always rejected
+tool_policies:
+  get_local_time: "read_only"
+  get_system_summary: "read_only"
+  list_available_tools: "read_only"
+
+  # Reserved future tool categories (safe defaults)
+  desktop_launch_app: "requires_confirmation"
+  browser_open_url: "requires_confirmation"
+  file_write: "requires_confirmation"
+  shell_execute: "forbidden"
+  process_kill: "forbidden"
+  windows_registry_edit: "forbidden"

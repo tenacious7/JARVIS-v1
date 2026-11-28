@@ -1,0 +1,39 @@
+# JARVIS — Local LLM Provider & Auto-Detection Configuration
+# Model names are NEVER hardcoded; Jarvis discovers installed models dynamically via Ollama.
+
+active_provider: "ollama"
+
+selection:
+  # Evaluation order when selecting a local model at startup
+  priority:
+    - "previous"
+    - "qwen"
+    - "fallback"
+  preferred_families:
+    - "qwen"
+    - "qwen2"
+    - "qwen2.5"
+    - "qwen3"
+  auto_download: false
+  cloud_fallback: false
+
+providers:
+  ollama:
+    enabled: true
+    base_url: "http://127.0.0.1:11434"
+    connect_timeout_seconds: 3.0
+    request_timeout_seconds: 120.0
+    # Conservative defaults for 6 GB RAM / 4 GB VRAM systems
+    options:
+      temperature: 0.7
+      num_ctx: 4096
+      keep_alive: "5m"
+
+  # Modular placeholders for future local providers (disabled in Phase 1)
+  lm_studio:
+    enabled: false
+    base_url: "http://127.0.0.1:1234/v1"
+
+  llama_cpp:
+    enabled: false
+    base_url: "http://127.0.0.1:8080/v1"

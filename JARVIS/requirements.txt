@@ -1,0 +1,22 @@
+# ==============================================================================
+# JARVIS — Phase 1 Core Dependencies (Lightweight, Windows 10/11 Compatible)
+# ==============================================================================
+# Designed for 6 GB RAM / 4 GB VRAM systems.
+# Only minimal dependencies are required for Phase 1 text & Ollama operation.
+
+PyYAML>=6.0.1,<7.0
+httpx>=0.27.0,<1.0
+
+# Development & Testing
+pytest>=8.0.0,<9.0
+
+# ==============================================================================
+# OPTIONAL — Future Local Voice Pipeline (Do NOT require for Phase 1 text mode)
+# Install individually only when configuring local voice components:
+# ==============================================================================
+# pipecat-ai>=0.0.60            # BSD-2-Clause | Voice pipeline orchestration
+# piper-tts>=1.2.0              # GPL-3.0-or-later (OHF-Voice/piper1-gpl)
+# openwakeword>=0.6.0           # Apache-2.0 | Local "Hey Jarvis" wake word
+# sounddevice>=0.4.7            # MIT | Local microphone & speaker I/O
+# numpy>=1.26.0,<2.0            # BSD-3-Clause | Audio frame buffers
+# mcp>=1.2.0                    # MIT | External MCP server client protocol

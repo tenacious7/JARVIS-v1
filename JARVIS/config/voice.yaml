@@ -1,0 +1,44 @@
+# JARVIS — Local Voice Subsystem Configuration (Optional in Phase 1)
+# All voice components are local-only. Text mode works even when voice is disabled or uninstalled.
+
+voice:
+  enabled: false
+  auto_download_models: false
+  wake_phrase: "Hey Jarvis"
+
+audio:
+  # Set to integer device index or null for OS default
+  input_device_index: null
+  output_device_index: null
+  sample_rate: 16000
+  channels: 1
+
+components:
+  pipecat:
+    enabled: false
+    transport: "local_audio"
+    allow_interruptions: true
+
+  wake_word:
+    enabled: false
+    engine: "openwakeword"
+    phrase: "Hey Jarvis"
+    model_path: "data/models/wakeword/hey_jarvis.onnx"
+    threshold: 0.5
+
+  speech_to_text:
+    enabled: false
+    engine: "whisper.cpp"
+    executable_path: ""
+    model_path: "data/models/whisper/ggml-base.en.bin"
+    language: "en"
+    threads: 4
+
+  text_to_speech:
+    enabled: false
+    engine: "piper"
+    # Note: OHF-Voice/piper1-gpl is licensed under GPL-3.0-or-later
+    voice_model_path: "data/models/piper/en_US-lessac-medium.onnx"
+    voice_config_path: "data/models/piper/en_US-lessac-medium.onnx.json"
+    speaker_id: 0
+    length_scale: 1.0

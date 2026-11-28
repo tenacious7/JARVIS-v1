@@ -1,0 +1,39 @@
+# Python environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local runtime data & databases (never commit personal history)
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/selected_model.json
+data/logs/
+data/models/
+
+# Reference repositories cloned locally via scripts/clone_references.ps1
+vendor/references/*
+!vendor/references/.gitkeep
+
+# Local model weights & audio artifacts
+*.onnx
+*.onnx.json
+*.gguf
+*.bin
+*.wav
+*.mp3
+
+# Environment secrets (not used by local-only core, kept ignored as safeguard)
+.env
+.env.local
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

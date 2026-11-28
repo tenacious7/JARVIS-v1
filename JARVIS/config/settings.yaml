@@ -1,0 +1,31 @@
+# JARVIS — Main Application Settings (Phase 1)
+# All paths are relative to the JARVIS project root unless absolute.
+
+app:
+  name: "Jarvis"
+  subtitle: "LOCAL AI ASSISTANT"
+  version: "0.1.0-phase1"
+  environment: "local"
+
+storage:
+  data_dir: "data"
+  database_path: "data/jarvis.db"
+  selected_model_file: "data/selected_model.json"
+  log_file: "data/logs/jarvis.log"
+
+logging:
+  level: "INFO"
+  max_bytes: 2097152
+  backup_count: 3
+  console_errors_only: true
+
+memory:
+  max_context_messages: 12
+  auto_create_session: true
+
+resources:
+  # Tuned for 6 GB RAM / 4 GB VRAM hardware constraints
+  single_active_llm_session: true
+  preload_voice_models: false
+  allow_auto_model_downloads: false
+  allow_cloud_fallback: false
