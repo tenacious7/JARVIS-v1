@@ -8,13 +8,16 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
-# Local runtime data & databases (never commit personal history)
+# Local runtime data, user settings, caches & databases (never commit personal history)
 data/*.db
 data/*.db-wal
 data/*.db-shm
 data/selected_model.json
+data/user_settings.json
 data/logs/
 data/models/
+data/tts_cache/
+data/workspace/
 
 # Reference repositories cloned locally via scripts/clone_references.ps1
 vendor/references/*

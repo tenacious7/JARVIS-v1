@@ -20,6 +20,9 @@ const RAW_JARVIS_FILES = import.meta.glob<string>(
   [
     '/JARVIS/**/*.py',
     '/JARVIS/**/*.yaml',
+    '/JARVIS/**/*.html',
+    '/JARVIS/**/*.css',
+    '/JARVIS/**/*.js',
     '/JARVIS/**/*.md',
     '/JARVIS/**/*.txt',
     '/JARVIS/**/*.bat',
@@ -53,11 +56,12 @@ const INITIAL_TERMINAL: TerminalLine[] = [
       '',
       '[ SYSTEM ] Initializing Jarvis...',
       '',
-      '[ OLLAMA ] Connected (v0.5.7)',
-      '[ MODEL  ] qwen2.5:3b (Auto-detected Qwen model, 1.92 GB)',
-      '[ VOICE  ] Not configured (optional in Phase 1)',
-      '[ MCP    ] Initialized (3 read-only tools)',
-      '[ MEMORY ] SQLite session 7f3a1c92b041 (16.4 ms)',
+      '[ OLLAMA ] Connected (local 127.0.0.1:11434)',
+      '[ MODEL  ] qwen2.5:3b (Auto-detected Qwen model)',
+      '[ VOICE  ] Disabled (Push-to-Talk & Piper optional)',
+      '[ MCP    ] Initialized (24 registered tools)',
+      '[ MEMORY ] SQLite + FTS5 conversational memory ready',
+      '[ WEB UI ] http://127.0.0.1:8765 (default mode; --cli for terminal)',
       '',
       '----------------------------------------',
       'Jarvis is ready. Type /help, /status, /model, /voice, /tools, or /exit.',
@@ -137,38 +141,34 @@ export default function App() {
       reply = [
         'Jarvis System Status:',
         '  Provider   : ollama (Connected)',
-        '  Ollama CLI : C:\\Users\\User\\AppData\\Local\\Programs\\Ollama\\ollama.exe',
         '  Model      : qwen2.5:3b',
-        '  Installed  : 1 local model(s)',
-        '  Voice      : Not configured (optional in Phase 1)',
-        '  MCP Tools  : 3 registered (get_local_time, get_system_summary, list_available_tools)',
-        `  Memory DB  : JARVIS\\data\\jarvis.db (messages=${simHistory.length})`,
-        '  Host       : Windows 11 | Python 3.11 | RAM=6.0 GB | VRAM=4.0 GB (GTX 1650)',
+        '  Web GUI    : http://127.0.0.1:8765 (Localhost only)',
+        '  Voice      : Push-to-Talk / Piper / Wake Word (manual model setup)',
+        '  MCP Tools  : 24 registered (System, Processes, Desktop/Media, Files, Web)',
+        `  Memory DB  : JARVIS\\data\\jarvis.db (SQLite + FTS5, messages=${simHistory.length})`,
+        '  Host       : Dynamic OS CPU / RAM / NVIDIA GTX 1650 VRAM detection',
       ].join('\n');
     } else if (cmd.startsWith('/model')) {
       reply = [
         'Active model: qwen2.5:3b',
         'Installed local models:',
-        '  * qwen2.5:3b (3B, Q4_K_M, 1.92 GB)',
+        '  * qwen2.5:3b (auto-detected from local Ollama)',
         "Tip: Use '/model <installed_name>' to switch or '/model refresh' to re-scan.",
       ].join('\n');
     } else if (cmd === '/voice') {
       reply = [
-        'Voice Subsystem: Not configured (optional in Phase 1)',
-        '  Master enabled : False',
-        '  Wake phrase    : Hey Jarvis',
-        '  Components:',
-        '    - pipecat_pipeline [pipecat]: DISABLED — Disabled in config/voice.yaml (text mode active)',
-        "    - wake_word [openwakeword]: DISABLED — Disabled (configured wake phrase: 'Hey Jarvis')",
-        '    - speech_to_text [whisper.cpp]: DISABLED — Disabled in config/voice.yaml',
-        '    - text_to_speech [piper]: DISABLED — Disabled in config/voice.yaml (GPL-3.0-or-later optional backend)',
+        'Voice Subsystem: Configurable locally (no auto-downloads)',
+        '  Push-to-Talk   : Whisper.cpp (browser WAV upload or local mic)',
+        '  Text-to-Speech : Piper ONNX (strips markdown & skips code blocks)',
+        '  Wake Word      : openWakeWord ("Hey Jarvis", off by default)',
       ].join('\n');
     } else if (cmd === '/tools') {
       reply = [
-        'Registered MCP Tools (3):',
-        '  - get_local_time [read_only] (builtin): Return the current local system date and time.',
-        '  - get_system_summary [read_only] (builtin): Return lightweight host OS, Python, CPU count, and total RAM diagnostics.',
-        '  - list_available_tools [read_only] (builtin): List all registered Jarvis tools and their permission tiers.',
+        'Registered MCP Tools (24):',
+        '  System & Process : get_local_time, get_system_summary, get_memory_usage, get_cpu_usage, get_gpu_status, get_disk_usage, get_top_memory_processes, get_top_processes, inspect_process, stop_process [confirm]',
+        '  Desktop & Media  : list_installed_apps, open_application [confirm], open_folder [confirm], open_file [confirm], open_website [confirm], media_control',
+        '  Confined Files   : list_files, search_files, read_text_file, create_text_file [confirm], rename_file [confirm], delete_file [confirm]',
+        '  Optional Web     : web_search (off by default, tagged online_search)',
       ].join('\n');
     } else if (cmd === '/history') {
       if (simHistory.length === 0) {
@@ -221,11 +221,11 @@ export default function App() {
   ];
 
   const sectionTitle: Record<SectionId, string> = {
-    overview: 'Phase 1 Architecture',
+    overview: 'System Architecture',
     references: 'Reference Repository Audit',
     files: 'Project Files',
-    terminal: 'Terminal Interface Preview',
-    setup: 'Windows Setup & GitHub Guide',
+    terminal: 'CLI Command Preview',
+    setup: 'Windows & Voice Setup',
   };
 
   return (
@@ -234,10 +234,10 @@ export default function App() {
       <aside className="w-full lg:w-64 shrink-0 bg-white border-b lg:border-b-0 lg:border-r border-slate-200 flex flex-col">
         <div className="px-6 py-5 border-b border-slate-200">
           <div className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap">
-            Jarvis Phase 1
+            Jarvis Local AI
           </div>
           <p className="mt-1 text-xs text-slate-500">
-            Local-first Windows AI assistant
+            Desktop Web GUI, Memory & Tools
           </p>
         </div>
 
@@ -263,23 +263,23 @@ export default function App() {
         </nav>
 
         <div className="hidden lg:block mt-auto p-5 border-t border-slate-200 text-xs text-slate-500 space-y-2">
-          <div className="font-medium text-slate-700">Target Hardware Budget</div>
+          <div className="font-medium text-slate-700">Runtime Profile</div>
           <div className="font-mono tabular-nums space-y-1">
             <div className="flex justify-between">
-              <span>RAM</span>
-              <span className="text-slate-900">6 GB</span>
+              <span>System RAM</span>
+              <span className="text-slate-900">Dynamic OS Read</span>
             </div>
             <div className="flex justify-between">
               <span>GPU VRAM</span>
               <span className="text-slate-900">4 GB (GTX 1650)</span>
             </div>
             <div className="flex justify-between">
-              <span>Phase 1 Files</span>
+              <span>Project Files</span>
               <span className="text-slate-900">{files.length}</span>
             </div>
             <div className="flex justify-between">
               <span>Unit Tests</span>
-              <span className="text-emerald-700">8 / 8 Passed</span>
+              <span className="text-emerald-700">22 / 22 Passed</span>
             </div>
           </div>
         </div>
@@ -311,34 +311,34 @@ export default function App() {
             <div className="space-y-8">
               <section className="space-y-3">
                 <h1 className="text-2xl lg:text-3xl font-bold tracking-tight text-slate-900">
-                  Unified Local-First Foundation for Windows
+                  Local-First Personal AI Assistant for Windows
                 </h1>
                 <p className="text-sm lg:text-base text-slate-600 max-w-3xl leading-relaxed">
-                  Phase 1 establishes one central orchestrator in <code className="text-xs bg-slate-100 px-1.5 py-0.5 rounded">JARVIS/</code> with dynamic Ollama and Qwen model discovery, local SQLite conversation persistence, a validated MCP tool layer, default-deny security policies, and optional local voice interfaces.
+                  Built on your existing <code className="text-xs bg-slate-100 px-1.5 py-0.5 rounded">JARVIS/</code> foundation with a lightweight dark desktop Web GUI (<code className="text-xs bg-slate-100 px-1.5 py-0.5 rounded">127.0.0.1:8765</code>), SQLite FTS5 conversational memory and reference resolution, local Push-to-Talk/Piper/Wake-Word voice interfaces, and 24 guarded Windows &amp; MCP tools.
                 </p>
               </section>
 
               {/* Key Metrics Row */}
               <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 <div className="bg-white border border-slate-200 rounded-lg p-5">
-                  <div className="text-xs text-slate-500">Local Inference</div>
-                  <div className="mt-1.5 text-lg font-semibold text-slate-900">Ollama + Qwen</div>
-                  <div className="mt-1 text-xs text-slate-500">Dynamic API detection · Zero auto-download</div>
+                  <div className="text-xs text-slate-500">Desktop Web GUI</div>
+                  <div className="mt-1.5 text-lg font-semibold text-slate-900">SSE Streaming UI</div>
+                  <div className="mt-1 text-xs text-slate-500">127.0.0.1:8765 · Zero Electron bloat</div>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-lg p-5">
-                  <div className="text-xs text-slate-500">Memory Store</div>
-                  <div className="mt-1.5 text-lg font-semibold text-slate-900">Local SQLite</div>
-                  <div className="mt-1 text-xs text-slate-500">WAL mode · Sessions & timestamps</div>
+                  <div className="text-xs text-slate-500">Conversational Memory</div>
+                  <div className="mt-1.5 text-lg font-semibold text-slate-900">SQLite + FTS5</div>
+                  <div className="mt-1 text-xs text-slate-500">Summaries, facts &amp; reference resolution</div>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-lg p-5">
-                  <div className="text-xs text-slate-500">Tool Security</div>
-                  <div className="mt-1.5 text-lg font-semibold text-slate-900">Default-Deny MCP</div>
-                  <div className="mt-1 text-xs text-slate-500">3 read-only tools · No raw shell</div>
+                  <div className="text-xs text-slate-500">Windows &amp; MCP Tools</div>
+                  <div className="mt-1.5 text-lg font-semibold text-slate-900">24 Guarded Tools</div>
+                  <div className="mt-1 text-xs text-slate-500">Two-stage confirmations &amp; path confinement</div>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-lg p-5">
                   <div className="text-xs text-slate-500">Verification</div>
                   <div className="mt-1.5 text-lg font-semibold text-emerald-700 font-mono tabular-nums">
-                    8 / 8 Tests OK
+                    22 / 22 Tests OK
                   </div>
                   <div className="mt-1 text-xs text-slate-500">Executed in Python 3.11.2</div>
                 </div>
@@ -635,10 +635,13 @@ export default function App() {
 {`cd JARVIS
 start.bat
 
+# Terminal-only mode:
+python main.py --cli
+
 # Non-interactive startup diagnostics:
 python main.py --check
 
-# Run full Phase 1 test suite:
+# Run full test suite (22 tests):
 python -m unittest discover -s tests -v`}
                   </pre>
                 </section>

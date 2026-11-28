@@ -6,21 +6,45 @@ security:
   allow_process_termination: false
   allow_system_settings_change: false
   require_admin_privileges: false
-  max_tool_argument_length: 2048
+  max_tool_argument_length: 4096
 
 # Permission tiers:
 #   read_only             -> Allowed automatically after input validation
 #   requires_confirmation -> Blocked unless explicit user approval is granted
 #   forbidden             -> Always rejected
 tool_policies:
+  # Read-only system, diagnostic, file inspection, and optional search tools
   get_local_time: "read_only"
   get_system_summary: "read_only"
+  get_memory_usage: "read_only"
+  get_cpu_usage: "read_only"
+  get_gpu_status: "read_only"
+  get_disk_usage: "read_only"
+  get_top_memory_processes: "read_only"
+  get_top_processes: "read_only"
+  inspect_process: "read_only"
   list_available_tools: "read_only"
+  list_installed_apps: "read_only"
+  list_files: "read_only"
+  search_files: "read_only"
+  read_text_file: "read_only"
+  web_search: "read_only"
 
-  # Reserved future tool categories (safe defaults)
+  # Guarded actions — ALWAYS require explicit user confirmation
+  stop_process: "requires_confirmation"
+  open_application: "requires_confirmation"
+  open_folder: "requires_confirmation"
+  open_file: "requires_confirmation"
+  open_website: "requires_confirmation"
+  media_control: "requires_confirmation"
+  create_text_file: "requires_confirmation"
+  rename_file: "requires_confirmation"
+  delete_file: "requires_confirmation"
   desktop_launch_app: "requires_confirmation"
   browser_open_url: "requires_confirmation"
   file_write: "requires_confirmation"
+
+  # Strictly forbidden actions
   shell_execute: "forbidden"
   process_kill: "forbidden"
   windows_registry_edit: "forbidden"

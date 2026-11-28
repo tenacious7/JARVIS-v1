@@ -1,4 +1,4 @@
-"""Modular local LLM provider interface.
+"""Modular local LLM provider interface with streaming and cooperative stop support.
 
 Architecturally inspired by OpenJarvis's InferenceEngine ABC (Apache-2.0),
 adapted strictly for local-only providers (Ollama today; LM Studio / llama.cpp later).
@@ -6,9 +6,10 @@ adapted strictly for local-only providers (Ollama today; LM Studio / llama.cpp l
 
 from __future__ import annotations
 
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Iterator
 
 
 class LLMProviderError(RuntimeError):
@@ -43,7 +44,19 @@ class ChatResponse:
     latency_ms: float = 0.0
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    stopped: bool = False
     raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class StreamChunk:
+    """Single streaming token delta from a local LLM provider."""
+
+    delta: str
+    done: bool = False
+    model: str = ""
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
 
 
 class BaseLLMProvider(ABC):
@@ -71,6 +84,26 @@ class BaseLLMProvider(ABC):
         options: dict[str, Any] | None = None,
     ) -> ChatResponse:
         """Generate a chat completion using an already-installed local model."""
+
+    def chat_stream(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        options: dict[str, Any] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> Iterator[StreamChunk]:
+        """Stream chat tokens; defaults to yielding a single chunk from chat()."""
+        response = self.chat(model=model, messages=messages, options=options)
+        if cancel_event and cancel_event.is_set():
+            yield StreamChunk(delta="", done=True, model=response.model)
+            return
+        yield StreamChunk(
+            delta=response.content,
+            done=True,
+            model=response.model,
+            prompt_tokens=response.prompt_tokens,
+            completion_tokens=response.completion_tokens,
+        )
 
 
 class LLMClient:
@@ -100,3 +133,17 @@ class LLMClient:
         options: dict[str, Any] | None = None,
     ) -> ChatResponse:
         return self._provider.chat(model=model, messages=messages, options=options)
+
+    def chat_stream(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        options: dict[str, Any] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> Iterator[StreamChunk]:
+        return self._provider.chat_stream(
+            model=model,
+            messages=messages,
+            options=options,
+            cancel_event=cancel_event,
+        )

@@ -1,4 +1,4 @@
-"""Local Ollama REST API provider.
+"""Local Ollama REST API provider with NDJSON streaming and cooperative cancellation.
 
 Uses httpx when installed and transparently falls back to Python's stdlib
 urllib.request so Jarvis remains operational in minimal environments.
@@ -8,12 +8,19 @@ Never pulls/downloads models automatically and never falls back to cloud APIs.
 from __future__ import annotations
 
 import json
+import threading
 import time
 import urllib.error
 import urllib.request
-from typing import Any
+from typing import Any, Iterator
 
-from ai.llm_client import BaseLLMProvider, ChatResponse, LLMProviderError, LocalModelInfo
+from ai.llm_client import (
+    BaseLLMProvider,
+    ChatResponse,
+    LLMProviderError,
+    LocalModelInfo,
+    StreamChunk,
+)
 
 try:
     import httpx  # type: ignore
@@ -37,6 +44,13 @@ class OllamaProvider(BaseLLMProvider):
         self.connect_timeout = connect_timeout
         self.request_timeout = request_timeout
         self.default_options = dict(default_options or {})
+
+    def set_temperature(self, temperature: float) -> None:
+        clamped = max(0.0, min(2.0, float(temperature)))
+        self.default_options["temperature"] = round(clamped, 2)
+
+    def get_temperature(self) -> float:
+        return float(self.default_options.get("temperature", 0.7))
 
     def _http_get_json(self, path: str, timeout: float) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
@@ -121,12 +135,13 @@ class OllamaProvider(BaseLLMProvider):
             )
         return models
 
-    def chat(
+    def _build_chat_payload(
         self,
         model: str,
         messages: list[dict[str, Any]],
-        options: dict[str, Any] | None = None,
-    ) -> ChatResponse:
+        options: dict[str, Any] | None,
+        stream: bool,
+    ) -> dict[str, Any]:
         merged_options = dict(self.default_options)
         if options:
             merged_options.update(options)
@@ -136,11 +151,20 @@ class OllamaProvider(BaseLLMProvider):
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
-            "stream": False,
+            "stream": stream,
             "keep_alive": keep_alive,
         }
         if merged_options:
             payload["options"] = merged_options
+        return payload
+
+    def chat(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        options: dict[str, Any] | None = None,
+    ) -> ChatResponse:
+        payload = self._build_chat_payload(model, messages, options, stream=False)
 
         started = time.perf_counter()
         data = self._http_post_json("/api/chat", payload=payload, timeout=self.request_timeout)
@@ -158,3 +182,70 @@ class OllamaProvider(BaseLLMProvider):
             completion_tokens=int(data.get("eval_count") or 0),
             raw=data,
         )
+
+    def chat_stream(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        options: dict[str, Any] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> Iterator[StreamChunk]:
+        """Stream NDJSON response tokens from Ollama /api/chat."""
+        payload = self._build_chat_payload(model, messages, options, stream=True)
+        url = f"{self.base_url}/api/chat"
+
+        if httpx is not None:
+            try:
+                with httpx.stream("POST", url, json=payload, timeout=self.request_timeout) as response:
+                    response.raise_for_status()
+                    for raw_line in response.iter_lines():
+                        if cancel_event and cancel_event.is_set():
+                            yield StreamChunk(delta="", done=True, model=model)
+                            return
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        chunk_data = json.loads(line)
+                        msg = chunk_data.get("message") or {}
+                        yield StreamChunk(
+                            delta=str(msg.get("content") or ""),
+                            done=bool(chunk_data.get("done", False)),
+                            model=str(chunk_data.get("model") or model),
+                            prompt_tokens=int(chunk_data.get("prompt_eval_count") or 0),
+                            completion_tokens=int(chunk_data.get("eval_count") or 0),
+                        )
+                        if chunk_data.get("done"):
+                            return
+            except Exception as exc:
+                raise LLMProviderError(f"Ollama streaming /api/chat failed: {exc}") from exc
+            return
+
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.request_timeout) as resp:
+                for raw_bytes in resp:
+                    if cancel_event and cancel_event.is_set():
+                        yield StreamChunk(delta="", done=True, model=model)
+                        return
+                    line = raw_bytes.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    chunk_data = json.loads(line)
+                    msg = chunk_data.get("message") or {}
+                    yield StreamChunk(
+                        delta=str(msg.get("content") or ""),
+                        done=bool(chunk_data.get("done", False)),
+                        model=str(chunk_data.get("model") or model),
+                        prompt_tokens=int(chunk_data.get("prompt_eval_count") or 0),
+                        completion_tokens=int(chunk_data.get("eval_count") or 0),
+                    )
+                    if chunk_data.get("done"):
+                        return
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+            raise LLMProviderError(f"Ollama streaming /api/chat failed: {exc}") from exc

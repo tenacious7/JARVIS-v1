@@ -1,135 +1,86 @@
-# JARVIS — Local-First Personal AI Assistant (Phase 1)
+# JARVIS — Local-First Personal AI Assistant
 
-Jarvis is a modular, local-first personal AI assistant engineered for Windows 10/11 machines with modest hardware (6 GB RAM / 4 GB VRAM, e.g., AMD Ryzen 5 + NVIDIA GTX 1650).
+Jarvis is a modular, local-first personal AI assistant engineered for Windows 10/11 PCs with modest hardware (e.g., NVIDIA GTX 1650 4 GB VRAM and dynamically detected system RAM).
 
-- **100% Local Operation:** Uses your locally installed **Ollama** service and existing **Qwen** model. Zero paid cloud APIs, zero automatic model downloads, zero cloud fallbacks.
-- **Unified Central Orchestrator:** One central brain (`core/orchestrator.py`) coordinating local LLM inference, SQLite conversation memory, validated MCP tools, security permissions, and optional local voice interfaces.
-- **Lightweight & Safe:** Single-active-session guard protects RAM/VRAM; optional voice dependencies are lazily checked so text mode always works out of the box.
+- **Modern Local Desktop Web GUI:** Minimal dark interface served strictly on `http://127.0.0.1:8765` using Python's built-in `ThreadingHTTPServer` — no Electron, no cloud services, no external CDN dependencies required.
+- **Real Conversational Memory:** SQLite + FTS5 full-text retrieval, multi-conversation management, rolling conversation summaries, conservative user-fact recall, active task context, and automatic reference resolution (*"Try again"*, *"Explain the second one"*, *"Close it"*, cross-conversation recall).
+- **100% Local Inference:** Automatically detects your installed **Ollama** service and existing **Qwen** model with live streaming and instant stop generation. Never downloads AI models or voice weights automatically.
+- **Guarded Windows & MCP Tools:** Live CPU/RAM/GPU/VRAM/Disk monitoring, process inspection with publisher metadata, two-stage confirmed process termination (critical OS process blocklist), safe approved app/folder/file/website launching, Windows media controls, directory-confined file operations, and optional online search.
+- **Optional Local Voice Pipeline:** Push-to-talk via browser/local mic + **Whisper.cpp**, offline markdown-cleaned **Piper TTS** with immediate interruption, and optional continuous `"Hey Jarvis"` wake-word listening via **openWakeWord**.
 
 ---
 
-## Architecture Overview
+## Launching Jarvis on Windows
 
-```text
-USER (Text / Optional Future Voice)
-  │
-  ▼
-[Voice Subsystem — Optional in Phase 1]
-  AudioManager → openWakeWord ("Hey Jarvis") → Whisper.cpp
-  │
-  ▼
-CENTRAL JARVIS ORCHESTRATOR (core/orchestrator.py)
-  ├── Local LLM Layer (ai/ollama_provider.py + core/model_detector.py)
-  ├── Intent Router & Single-Session Task Guard
-  ├── Security Policy & Input Validator (security/)
-  ├── MCP Tool Registry & Executor (mcp/)
-  └── SQLite Conversation Memory & Retriever (memory/)
-  │
-  ▼
-[Voice Output — Optional in Phase 1]
-  Piper TTS (local ONNX) → AudioManager (Speaker)
+Ensure Ollama is running locally with your Qwen model (`ollama list`), then double-click **`start.bat`** inside `JARVIS/` (or run from Command Prompt / PowerShell):
+
+```bat
+cd JARVIS
+start.bat
+```
+
+`start.bat` uses your existing system Python without automatically creating virtual environments, upgrading pip, or downloading packages. By default, `main.py` starts the local web server at `http://127.0.0.1:8765` and opens the GUI in your browser.
+
+### Optional Launch Flags
+```powershell
+# Launch in classic terminal-only CLI mode
+python main.py --cli
+
+# Run non-interactive startup diagnostics and exit
+python main.py --check
+
+# Start GUI server on a custom localhost port without auto-opening a browser tab
+python main.py --port 8770 --no-browser
 ```
 
 ---
 
-## Quick Start (Windows 10/11)
+## Configuring Optional Local Voice Models
 
-### Prerequisites
-1. **Python 3.10+** installed and added to `PATH`.
-2. **Ollama** installed and running locally with your Qwen model already pulled (verify via `ollama list`).
+Text chat, conversational memory, GUI, and system tools work immediately with **zero** voice dependencies installed. To enable offline voice locally:
 
-### Launch via `start.bat`
-Simply double-click **`start.bat`** inside the `JARVIS/` folder (or run `start.bat` from Command Prompt / PowerShell).
+1. **Install optional Python packages manually (only if needed):**
+   ```powershell
+   pip install sounddevice numpy piper-tts openwakeword
+   ```
+   *(Optional enhanced process telemetry: `pip install psutil`)*
 
-On first launch, `start.bat` will:
-1. Open the `JARVIS` project directory.
-2. Verify Python and required configuration files.
-3. Activate `.venv` if present — or offer a safe prompt to create `.venv` and install lightweight Phase 1 packages (`PyYAML`, `httpx`, `pytest`) without downloading any AI models.
-4. Start `main.py`, auto-detect Ollama and your installed Qwen model, initialize SQLite memory and MCP tools, and open the interactive terminal.
+2. **Whisper.cpp (Local Speech-to-Text):**
+   - Download a Windows release of `whisper.cpp` (`whisper-cli.exe`) from `https://github.com/ggml-org/whisper.cpp/releases`.
+   - Place a lightweight GGML model (e.g., `ggml-base.en.bin`) in `JARVIS\data\models\whisper\ggml-base.en.bin`.
+   - Set `components.speech_to_text.executable_path` in `config\voice.yaml` (or add `whisper-cli.exe` to your Windows `PATH`).
 
-### Manual Setup (Alternative)
+3. **Piper TTS (Offline Text-to-Speech — GPL-3.0-or-later):**
+   - Download a Piper voice `.onnx` and matching `.onnx.json` file (e.g., `en_US-lessac-medium.onnx`) into `JARVIS\data\models\piper\`.
+   - Ensure `piper.exe` is in `PATH` or `piper-tts` is installed in Python.
+
+4. **openWakeWord (Optional Continuous `"Hey Jarvis"` Wake Word):**
+   - Place the local `hey_jarvis.onnx` wake-word model in `JARVIS\data\models\wakeword\hey_jarvis.onnx`.
+   - Enable Voice, Wake Word, and Continuous Listening inside the Jarvis **Settings** view.
+
+---
+
+## Running the Full Test Suite
+
+Using Python's built-in `unittest` (zero external test runner required):
 ```powershell
 cd JARVIS
-python -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt
-python main.py
-```
-
-### Diagnostics Check (Non-Interactive)
-```powershell
-python main.py --check
-```
-
----
-
-## Terminal Commands
-
-| Command | Description |
-|---|---|
-| `/help` | List available commands |
-| `/status` | Inspect Ollama, active model, MCP tools, SQLite memory, voice readiness, and host diagnostics |
-| `/model` | List all locally installed Ollama models |
-| `/model <name>` | Switch to another already-installed local model (persisted to `data/selected_model.json`) |
-| `/model refresh` | Re-scan local Ollama models |
-| `/voice` | Inspect optional local voice component configuration |
-| `/tools` | Display registered MCP tools and security tiers |
-| `/history` | View recent conversation turns stored in SQLite |
-| `/clear` | Clear messages from the active session |
-| `/exit` | Shut down Jarvis cleanly |
-
----
-
-## How Ollama & Qwen Auto-Detection Works
-
-At startup, `core/model_detector.py` executes a strict local-only detection sequence:
-1. Locates the `ollama` binary (`PATH` or `%LOCALAPPDATA%\Programs\Ollama\ollama.exe`).
-2. Queries `http://127.0.0.1:11434/api/tags` and `/api/version` (configurable in `config/models.yaml`).
-3. Dynamically reads all locally installed models — **no model name is ever hardcoded**.
-4. Evaluates selection priority (`config/models.yaml`):
-   1. **Previously selected model** (loaded from `data/selected_model.json`, if still installed).
-   2. **Qwen family model** (matches `qwen`, `qwen2`, `qwen2.5`, `qwen3` dynamically; picks the smallest footprint when multiple Qwen variants exist to protect 6 GB RAM / 4 GB VRAM).
-   3. **Fallback** (first available locally installed model).
-   4. If Ollama is stopped or no models exist, prints clear recovery instructions without crashing or downloading anything.
-
----
-
-## Reference Repositories & Reuse Strategy
-
-To clone the four reference repositories locally into `vendor/references/` for architectural study:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\clone_references.ps1
-```
-
-See [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) for license details (Apache-2.0 for OpenJarvis, MIT for Friday, BSD-2-Clause for Pipecat, and **GPL-3.0-or-later** for `OHF-Voice/piper1-gpl`).
-
----
-
-## Running Unit Tests
-
-Using `unittest` (zero external dependencies required):
-```powershell
 python -m unittest discover -s tests -v
 ```
 
-Or using `pytest` (when installed from `requirements.txt`):
+Or using `pytest`:
 ```powershell
+cd JARVIS
 pytest -v
 ```
 
 ---
 
-## Pushing to GitHub
+## Reference Repositories & Licensing
 
+Run `scripts\clone_references.ps1` to clone OpenJarvis, Friday, Pipecat, and Piper locally into `vendor\references\`:
 ```powershell
-cd JARVIS
-git init
-git add .
-git commit -m "Phase 1: Jarvis local-first core orchestrator, Ollama detection, MCP, and SQLite memory"
-git branch -M main
-git remote add origin https://github.com/<your-username>/<your-repo>.git
-git push -u origin main
+powershell -ExecutionPolicy Bypass -File .\scripts\clone_references.ps1
 ```
 
-`.gitignore` automatically excludes `.venv/`, SQLite database files (`data/*.db`), logs, local model weights, and `vendor/references/`.
+See [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) for complete license documentation.

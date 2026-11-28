@@ -1,18 +1,22 @@
 # ==============================================================================
-# JARVIS — Phase 1 Core Dependencies (Lightweight, Windows 10/11 Compatible)
+# JARVIS — Core Dependencies (Lightweight, Windows 10/11 Compatible)
 # ==============================================================================
-# Designed for 6 GB RAM / 4 GB VRAM systems.
-# Only minimal dependencies are required for Phase 1 text & Ollama operation.
+# Designed for resource-constrained Windows PCs (4 GB VRAM, ~6-8 GB RAM).
+# Core GUI + Ollama + SQLite + MCP tools run using ONLY these lightweight
+# packages (and fall back cleanly to Python stdlib where possible).
 
 PyYAML>=6.0.1,<7.0
 httpx>=0.27.0,<1.0
+
+# Optional enhanced system/process telemetry (recommended, stdlib/Win32 fallback included)
+# psutil>=6.0.0,<7.0
 
 # Development & Testing
 pytest>=8.0.0,<9.0
 
 # ==============================================================================
-# OPTIONAL — Future Local Voice Pipeline (Do NOT require for Phase 1 text mode)
-# Install individually only when configuring local voice components:
+# OPTIONAL — Local Voice Pipeline (Never required for text/GUI mode)
+# Install manually only when configuring local voice models:
 # ==============================================================================
 # pipecat-ai>=0.0.60            # BSD-2-Clause | Voice pipeline orchestration
 # piper-tts>=1.2.0              # GPL-3.0-or-later (OHF-Voice/piper1-gpl)

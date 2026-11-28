@@ -1,7 +1,7 @@
-"""Central MCP integration manager.
+"""Central MCP integration manager registering all verified Phase 1 & Phase 2+ tools.
 
-Bridges built-in Phase 1 read-only tools and future external MCP servers
-(desktop, browser, system, media agents) under a unified discovery and
+Bridges built-in system, desktop, confined file, and optional web search tools
+plus future external MCP stdio/SSE servers under a unified discovery and
 security-validated execution interface.
 """
 
@@ -9,14 +9,17 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime
+from pathlib import Path
 from typing import Any
 
+from agents.desktop.desktop_tools import DesktopAgentPlugin
+from agents.files.file_tools import FileAgentPlugin
+from agents.system.system_tools import SystemAgentPlugin
+from agents.web.search_tools import WebSearchAgentPlugin
 from mcp.tool_executor import ToolExecutionResult, ToolExecutor
 from mcp.tool_registry import ToolDefinition, ToolRegistry
 from security.action_validator import ActionValidator
 from security.permission_manager import PermissionManager, PermissionTier
-from utils.diagnostics import collect_system_diagnostics
 
 
 @dataclass(frozen=True)
@@ -30,16 +33,23 @@ class MCPServerEndpoint:
 
 
 class MCPManager:
-    """Manages local registered tools and future MCP client connections."""
+    """Manages registered local tools, plugin agents, and future MCP client connections."""
 
     def __init__(
         self,
         permission_manager: PermissionManager,
         action_validator: ActionValidator,
+        project_root: Path | None = None,
+        approved_directories: list[Path] | None = None,
+        internet_search_enabled: bool = True,
         logger: logging.Logger | None = None,
     ) -> None:
         self._logger = logger or logging.getLogger("jarvis.mcp")
         self._permissions = permission_manager
+        self._project_root = (project_root or Path.cwd()).resolve()
+        default_workspace = self._project_root / "data" / "workspace"
+        self._approved_directories = list(approved_directories or [default_workspace])
+        self.web_plugin = WebSearchAgentPlugin(enabled=internet_search_enabled)
         self.registry = ToolRegistry()
         self.executor = ToolExecutor(
             registry=self.registry,
@@ -54,35 +64,33 @@ class MCPManager:
     def is_initialized(self) -> bool:
         return self._initialized
 
+    def set_internet_search_enabled(self, enabled: bool) -> None:
+        self.web_plugin.enabled = bool(enabled)
+
     def initialize(self) -> None:
-        """Register Phase 1 safe read-only diagnostic tools."""
+        """Register all verified local agent plugin tools and meta-discovery tool."""
         if self._initialized:
             return
 
-        self.register_tool(
-            ToolDefinition(
-                name="get_local_time",
-                description="Return the current local system date and time.",
-                parameters={},
-                permission_tier=PermissionTier.READ_ONLY,
-                source="builtin",
-                handler=self._tool_get_local_time,
-            )
-        )
-        self.register_tool(
-            ToolDefinition(
-                name="get_system_summary",
-                description="Return lightweight host OS, Python, CPU count, and total RAM diagnostics.",
-                parameters={},
-                permission_tier=PermissionTier.READ_ONLY,
-                source="builtin",
-                handler=self._tool_get_system_summary,
-            )
-        )
+        default_workspace = self._project_root / "data" / "workspace"
+        plugins = [
+            SystemAgentPlugin(),
+            DesktopAgentPlugin(approved_directories=self._approved_directories),
+            FileAgentPlugin(
+                approved_directories=self._approved_directories,
+                default_workspace=default_workspace,
+            ),
+            self.web_plugin,
+        ]
+
+        for plugin in plugins:
+            for tool in plugin.get_tools():
+                self.register_tool(tool)
+
         self.register_tool(
             ToolDefinition(
                 name="list_available_tools",
-                description="List all registered Jarvis tools and their permission tiers.",
+                description="List all registered Jarvis MCP tools and their permission tiers.",
                 parameters={},
                 permission_tier=PermissionTier.READ_ONLY,
                 source="builtin",
@@ -120,24 +128,18 @@ class MCPManager:
         )
 
     def status_summary(self) -> dict[str, Any]:
+        tools = self.registry.list_tools()
         return {
             "initialized": self._initialized,
-            "registered_tool_count": len(self.registry.list_tools()),
-            "registered_tools": [t.name for t in self.registry.list_tools()],
+            "registered_tool_count": len(tools),
+            "read_only_count": sum(1 for t in tools if t.permission_tier == PermissionTier.READ_ONLY),
+            "confirmation_count": sum(
+                1 for t in tools if t.permission_tier == PermissionTier.REQUIRES_CONFIRMATION
+            ),
+            "registered_tools": [t.name for t in tools],
             "external_servers": list(self._servers.keys()),
+            "internet_search_enabled": self.web_plugin.enabled,
         }
-
-    @staticmethod
-    def _tool_get_local_time(_args: dict[str, Any]) -> dict[str, Any]:
-        now = datetime.now().astimezone()
-        return {
-            "local_time": now.strftime("%Y-%m-%d %H:%M:%S %Z"),
-            "iso": now.isoformat(timespec="seconds"),
-        }
-
-    @staticmethod
-    def _tool_get_system_summary(_args: dict[str, Any]) -> dict[str, Any]:
-        return collect_system_diagnostics()
 
     def _tool_list_available_tools(self, _args: dict[str, Any]) -> dict[str, Any]:
-        return {"tools": self.discover_tools()}
+        return {"source_type": "local_system", "tools": self.discover_tools()}

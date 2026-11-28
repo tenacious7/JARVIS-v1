@@ -1,20 +1,17 @@
-"""Runtime local model manager.
-
-Coordinates ModelDetector, active model tracking, safe switching between
-already-installed models, and persisting user selection locally.
-"""
+"""Runtime local model manager with streaming, temperature, and persistence support."""
 
 from __future__ import annotations
 
-from typing import Any
+import threading
+from typing import Any, Iterator
 
-from ai.llm_client import ChatResponse, LLMClient, LLMProviderError, LocalModelInfo
+from ai.llm_client import ChatResponse, LLMClient, LLMProviderError, LocalModelInfo, StreamChunk
 from core.config_loader import ConfigLoader
 from core.model_detector import ModelDetectionResult, ModelDetector
 
 
 class ModelManager:
-    """Manages active local LLM discovery, selection, and chat invocation."""
+    """Manages active local LLM discovery, selection, temperature, and chat invocation."""
 
     def __init__(
         self,
@@ -33,6 +30,8 @@ class ModelManager:
         )
         self._last_detection: ModelDetectionResult | None = None
         self._active_model: LocalModelInfo | None = None
+        ollama_opts = models_config.get("providers", {}).get("ollama", {}).get("options", {})
+        self._temperature: float = float(ollama_opts.get("temperature", 0.7))
 
     @property
     def active_model(self) -> LocalModelInfo | None:
@@ -41,6 +40,16 @@ class ModelManager:
     @property
     def last_detection(self) -> ModelDetectionResult | None:
         return self._last_detection
+
+    @property
+    def temperature(self) -> float:
+        return self._temperature
+
+    def set_temperature(self, value: float) -> float:
+        self._temperature = round(max(0.0, min(2.0, float(value))), 2)
+        if hasattr(self._client.provider, "set_temperature"):
+            self._client.provider.set_temperature(self._temperature)
+        return self._temperature
 
     @property
     def is_ready(self) -> bool:
@@ -87,9 +96,36 @@ class ModelManager:
             f"Jarvis does not download models automatically. Installed models: {names}",
         )
 
-    def chat(self, messages: list[dict[str, Any]]) -> ChatResponse:
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        options: dict[str, Any] | None = None,
+    ) -> ChatResponse:
         if self._active_model is None:
             raise LLMProviderError(
-                "No local model is currently selected. Run /status or start Ollama first."
+                "No local model is currently selected. Start Ollama and refresh models."
             )
-        return self._client.chat(model=self._active_model.name, messages=messages)
+        merged = {"temperature": self._temperature}
+        if options:
+            merged.update(options)
+        return self._client.chat(model=self._active_model.name, messages=messages, options=merged)
+
+    def chat_stream(
+        self,
+        messages: list[dict[str, Any]],
+        options: dict[str, Any] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> Iterator[StreamChunk]:
+        if self._active_model is None:
+            raise LLMProviderError(
+                "No local model is currently selected. Start Ollama and refresh models."
+            )
+        merged = {"temperature": self._temperature}
+        if options:
+            merged.update(options)
+        return self._client.chat_stream(
+            model=self._active_model.name,
+            messages=messages,
+            options=merged,
+            cancel_event=cancel_event,
+        )

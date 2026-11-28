@@ -1,21 +1,25 @@
-"""Central Jarvis Orchestrator — single unified brain for Phase 1 and beyond.
+"""Central Jarvis Orchestrator — unified local brain for GUI, CLI, Voice, Memory, and MCP Tools.
 
 Coordinates:
-- Configuration & logging
-- Dynamic Ollama/Qwen local model detection (via ModelManager)
-- SQLite conversation memory & retrieval
-- MCP tool registry & validated executor (with PermissionManager & ActionValidator)
-- Optional local voice subsystem interfaces (VoiceManager)
-- Event bus & single-session task guard
+- Configuration, persisted user settings, and rotating redacted logging
+- Dynamic Ollama/Qwen local model detection, streaming, and stop generation
+- Real conversational memory (SQLite + FTS5 + summaries + user facts + reference resolution + task context)
+- Structured JSON <tool_call> execution loop with loop guard & permission checks
+- Pending user confirmation workflow (including two-stage graceful -> force process termination)
+- Optional local voice subsystem (push-to-talk, Piper TTS, wake word)
 """
 
 from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+import re
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from ai.llm_client import BaseLLMProvider, LLMClient, LLMProviderError
 from ai.model_manager import ModelManager
@@ -26,8 +30,11 @@ from core.config_loader import ConfigLoader, JarvisConfig
 from core.event_manager import EventManager
 from core.intent_router import IntentRouter, IntentType
 from core.model_detector import ModelDetectionResult
+from core.settings_store import UserSettingsStore
 from core.task_manager import TaskManager
 from mcp.mcp_manager import MCPManager
+from mcp.tool_executor import ToolExecutionResult
+from memory.context_builder import ContextBuilder
 from memory.conversation_memory import ConversationMemory, SessionInfo
 from memory.database import LocalDatabase
 from memory.retrieval import MemoryRetriever
@@ -36,6 +43,9 @@ from security.permission_manager import PermissionManager
 from utils.diagnostics import StartupTimer, collect_system_diagnostics
 from utils.logger import setup_logger
 from voice.voice_manager import VoiceManager
+
+_TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*(\{[\s\S]*?\})\s*</tool_call>", re.I)
+_MAX_TOOL_LOOP_STEPS = 4
 
 
 @dataclass(frozen=True)
@@ -51,12 +61,25 @@ class StartupReport:
 
 
 @dataclass(frozen=True)
+class PendingConfirmation:
+    id: str
+    session_id: str
+    tool_name: str
+    arguments: dict[str, Any]
+    summary: str
+    warning: str = ""
+
+
+@dataclass(frozen=True)
 class TurnResult:
     response_text: str
     should_exit: bool = False
     used_tool: str | None = None
     model_name: str | None = None
     latency_ms: float = 0.0
+    stopped: bool = False
+    pending_confirmation: PendingConfirmation | None = None
+    tool_events: list[dict[str, Any]] = field(default_factory=list)
 
 
 class JarvisOrchestrator:
@@ -88,7 +111,12 @@ class JarvisOrchestrator:
             console_errors_only=bool(log_cfg.get("console_errors_only", True)),
         )
 
-        # 2. Core event & task primitives
+        # 2. Persisted user settings
+        settings_path = self.config_loader.resolve_path("data/user_settings.json")
+        self.settings_store = UserSettingsStore(settings_path)
+        self.user_settings: dict[str, Any] = self.settings_store.load()
+
+        # 3. Core event, task, and cancellation primitives
         self.events = EventManager(logger=self.logger)
         resources_cfg = self.config.settings.get("resources", {})
         self.task_manager = TaskManager(
@@ -96,30 +124,45 @@ class JarvisOrchestrator:
         )
         self.intent_router = IntentRouter()
         self.actions = ActionRegistry()
+        self._cancel_event = threading.Event()
+        self._pending_confirmations: dict[str, PendingConfirmation] = {}
 
-        # 3. Security & MCP tool foundation
+        # 4. Security & MCP tool foundation
         self.permissions = PermissionManager(self.config.permissions)
         self.validator = ActionValidator(max_arg_length=self.permissions.max_argument_length)
+        workspace_dir = self.config_loader.resolve_path("data/workspace")
         self.mcp = MCPManager(
             permission_manager=self.permissions,
             action_validator=self.validator,
+            project_root=self.project_root,
+            approved_directories=[workspace_dir],
+            internet_search_enabled=bool(
+                self.user_settings.get("tools", {}).get("internet_search_enabled", True)
+            ),
             logger=self.logger,
         )
 
-        # 4. Local SQLite memory foundation
+        # 5. Local SQLite conversational memory, FTS5 retrieval, & ContextBuilder
         db_path = self.config_loader.resolve_path(
             str(storage_cfg.get("database_path", "data/jarvis.db"))
         )
         memory_cfg = self.config.settings.get("memory", {})
+        user_mem_cfg = self.user_settings.get("memory", {})
+        max_ctx = int(user_mem_cfg.get("max_context_messages", memory_cfg.get("max_context_messages", 16)))
         self.database = LocalDatabase(db_path=db_path)
         self.memory = ConversationMemory(
             database=self.database,
-            max_context_messages=int(memory_cfg.get("max_context_messages", 12)),
+            max_context_messages=max_ctx,
         )
         self.retriever = MemoryRetriever(database=self.database)
+        self.context_builder = ContextBuilder(
+            memory=self.memory,
+            retriever=self.retriever,
+            allow_cross_session_recall=bool(user_mem_cfg.get("allow_cross_session_recall", True)),
+        )
         self.current_session: SessionInfo | None = None
 
-        # 5. Local LLM provider & ModelManager
+        # 6. Local LLM provider & ModelManager
         provider = llm_provider or self._build_default_provider()
         self.llm_client = LLMClient(provider=provider)
         selected_model_file = str(
@@ -131,14 +174,19 @@ class JarvisOrchestrator:
             config_loader=self.config_loader,
             selected_model_file=selected_model_file,
         )
+        saved_temp = self.user_settings.get("model", {}).get("temperature")
+        if saved_temp is not None:
+            self.model_manager.set_temperature(float(saved_temp))
 
-        # 6. Optional local voice manager (never required for text mode)
+        # 7. Optional local voice manager (never required for text mode)
         self.voice = VoiceManager(
             voice_config=self.config.voice,
             project_root=self.project_root,
             orchestrator_callback=self._handle_voice_transcript,
             logger=self.logger,
         )
+        if isinstance(self.user_settings.get("voice"), dict):
+            self.voice.apply_settings(self.user_settings["voice"])
 
         self._startup_report: StartupReport | None = None
         self._register_commands()
@@ -155,7 +203,7 @@ class JarvisOrchestrator:
 
     def initialize(self, session_id: str | None = None) -> StartupReport:
         """Initialize MCP, local LLM auto-detection, memory session, and optional voice."""
-        self.logger.info("Initializing Jarvis Phase 1 orchestrator...")
+        self.logger.info("Initializing Jarvis orchestrator...")
 
         self.mcp.initialize()
         self.timer.mark("mcp_initialized")
@@ -171,15 +219,19 @@ class JarvisOrchestrator:
                 self.current_session = existing
             else:
                 self.current_session = self.memory.create_session(
-                    title="Terminal Session",
+                    title="New Conversation",
                     model_name=selected_name,
                     session_id=session_id,
                 )
         else:
-            self.current_session = self.memory.create_session(
-                title="Terminal Session",
-                model_name=selected_name,
-            )
+            existing_sessions = self.memory.list_sessions(limit=1)
+            if existing_sessions:
+                self.current_session = existing_sessions[0]
+            else:
+                self.current_session = self.memory.create_session(
+                    title="New Conversation",
+                    model_name=selected_name,
+                )
         self.timer.mark("memory_ready")
 
         if detection.service_running:
@@ -202,7 +254,7 @@ class JarvisOrchestrator:
 
         voice_label = self.voice.short_status_label()
         mcp_count = len(self.mcp.registry.list_tools())
-        mcp_label = f"Initialized ({mcp_count} read-only tools)"
+        mcp_label = f"Initialized ({mcp_count} registered tools)"
 
         total_ms = self.timer.total_ms()
         self._startup_report = StartupReport(
@@ -222,24 +274,210 @@ class JarvisOrchestrator:
                 "ollama_connected": detection.service_running,
                 "selected_model": selected_name,
                 "startup_ms": total_ms,
+                "fts5_enabled": self.database.fts5_enabled,
             },
         )
         self.logger.info(
-            "Jarvis startup completed in %.2f ms | Ollama=%s | Model=%s | Voice=%s",
+            "Jarvis startup completed in %.2f ms | Ollama=%s | Model=%s | FTS5=%s | Tools=%d",
             total_ms,
             ollama_label,
             selected_name or "none",
-            voice_label,
+            self.database.fts5_enabled,
+            mcp_count,
         )
         return self._startup_report
 
-    def handle_input(self, user_text: str) -> TurnResult:
-        """Process a single user text turn through routing, tools, or local LLM."""
-        if self.current_session is None:
-            self.initialize()
-        assert self.current_session is not None
+    # ------------------------------------------------------------------
+    # Session & Settings Management
+    # ------------------------------------------------------------------
 
-        intent = self.intent_router.route(user_text)
+    def ensure_session(self, session_id: str | None = None) -> SessionInfo:
+        if session_id:
+            existing = self.memory.get_session(session_id)
+            if existing is not None:
+                self.current_session = existing
+                return existing
+            model_name = self.model_manager.active_model.name if self.model_manager.active_model else None
+            created = self.memory.create_session(model_name=model_name, session_id=session_id)
+            self.current_session = created
+            return created
+        if self.current_session is None:
+            model_name = self.model_manager.active_model.name if self.model_manager.active_model else None
+            self.current_session = self.memory.create_session(model_name=model_name)
+        return self.current_session
+
+    def update_user_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
+        """Persist settings locally and apply live changes without restarting."""
+        saved = self.settings_store.save(updates)
+        self.user_settings = saved
+
+        model_cfg = saved.get("model", {})
+        if "temperature" in model_cfg:
+            self.model_manager.set_temperature(float(model_cfg["temperature"]))
+        if "active_model" in updates.get("model", {}) and updates["model"]["active_model"]:
+            self.model_manager.select_model(str(updates["model"]["active_model"]))
+
+        mem_cfg = saved.get("memory", {})
+        if "max_context_messages" in mem_cfg:
+            self.memory.set_max_context_messages(int(mem_cfg["max_context_messages"]))
+        if "allow_cross_session_recall" in mem_cfg:
+            self.context_builder.allow_cross_session_recall = bool(
+                mem_cfg["allow_cross_session_recall"]
+            )
+
+        tools_cfg = saved.get("tools", {})
+        if "internet_search_enabled" in tools_cfg:
+            self.mcp.set_internet_search_enabled(bool(tools_cfg["internet_search_enabled"]))
+
+        voice_cfg = saved.get("voice", {})
+        if isinstance(voice_cfg, dict):
+            self.voice.apply_settings(voice_cfg)
+
+        self.logger.info("Updated local user settings.")
+        return saved
+
+    def get_live_status_snapshot(self) -> dict[str, Any]:
+        """Return real, non-fabricated runtime status for the GUI & /status."""
+        detection = self.model_manager.last_detection or self.model_manager.detect_and_select()
+        sys_diag = collect_system_diagnostics(include_live_usage=True)
+        active_model = self.model_manager.active_model
+        return {
+            "ollama": {
+                "connected": detection.service_running,
+                "installed": detection.ollama_installed,
+                "version": detection.service_version,
+                "binary_path": detection.ollama_binary_path,
+                "error": detection.error_message,
+                "instructions": detection.instructions,
+            },
+            "model": {
+                "active": active_model.name if active_model else None,
+                "size_gb": active_model.size_gb if active_model else 0.0,
+                "selection_reason": detection.selection_reason,
+                "temperature": self.model_manager.temperature,
+                "available": [
+                    {
+                        "name": m.name,
+                        "size_gb": m.size_gb,
+                        "parameter_size": m.parameter_size,
+                        "quantization": m.quantization,
+                        "family": m.family,
+                    }
+                    for m in detection.available_models
+                ],
+            },
+            "system": sys_diag,
+            "voice": self.voice.detailed_report(),
+            "mcp": self.mcp.status_summary(),
+            "memory": {
+                "database_path": str(self.database.db_path),
+                "fts5_enabled": self.database.fts5_enabled,
+                "session_count": len(self.memory.list_sessions(limit=500)),
+                "fact_count": len(self.memory.list_facts(limit=100)),
+                "max_context_messages": self.memory.max_context_messages,
+                "allow_cross_session_recall": self.context_builder.allow_cross_session_recall,
+            },
+            "generating": self.task_manager.active_task is not None,
+        }
+
+    # ------------------------------------------------------------------
+    # Generation Control & Confirmations
+    # ------------------------------------------------------------------
+
+    def stop_generation(self) -> bool:
+        """Signal any active streaming LLM generation to stop immediately."""
+        self._cancel_event.set()
+        self.voice.stop_speaking()
+        return True
+
+    def create_pending_confirmation(
+        self,
+        session_id: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+        warning: str = "",
+    ) -> PendingConfirmation:
+        cid = uuid.uuid4().hex[:10]
+        summary = self._describe_guarded_action(tool_name, arguments)
+        pending = PendingConfirmation(
+            id=cid,
+            session_id=session_id,
+            tool_name=tool_name,
+            arguments=dict(arguments),
+            summary=summary,
+            warning=warning,
+        )
+        self._pending_confirmations[cid] = pending
+        return pending
+
+    def resolve_confirmation(self, confirmation_id: str, approved: bool) -> TurnResult:
+        """Execute or cancel a previously requested guarded tool action."""
+        pending = self._pending_confirmations.pop(confirmation_id, None)
+        if pending is None:
+            return TurnResult(response_text="That confirmation request is no longer active or has already been processed.")
+
+        session = self.ensure_session(pending.session_id)
+
+        if not approved:
+            msg = f"Cancelled: `{pending.tool_name}` was not executed."
+            self.memory.add_message(session.id, "assistant", msg, model_name="security")
+            return TurnResult(response_text=msg)
+
+        result = self.mcp.execute_tool(
+            tool_name=pending.tool_name,
+            arguments=pending.arguments,
+            user_confirmed=True,
+        )
+        self._record_tool_in_task_context(session.id, pending.tool_name, pending.arguments, result)
+
+        # Two-stage safety: if graceful process termination did not close it, ask a SECOND time before force kill
+        if (
+            pending.tool_name == "stop_process"
+            and result.success
+            and result.output.get("requires_force_confirmation")
+        ):
+            force_args = dict(pending.arguments)
+            force_args["force"] = True
+            next_confirm = self.create_pending_confirmation(
+                session_id=session.id,
+                tool_name="stop_process",
+                arguments=force_args,
+                warning="Graceful termination did not close the process. Force termination may cause unsaved work to be lost.",
+            )
+            msg = (
+                f"Graceful close did not terminate `{pending.arguments.get('process_name') or 'PID ' + str(pending.arguments.get('pid'))}`.\n"
+                f"Detail: {result.output.get('detail')}\n\n"
+                "Do you want to force-terminate this process?"
+            )
+            self.memory.add_message(session.id, "assistant", msg, model_name="mcp-tool")
+            return TurnResult(
+                response_text=msg,
+                used_tool=pending.tool_name,
+                pending_confirmation=next_confirm,
+            )
+
+        if result.success:
+            formatted = self._format_tool_output(pending.tool_name, result.output)
+        else:
+            formatted = f"Action `{pending.tool_name}` was blocked or failed: {result.error}"
+
+        self.memory.add_message(session.id, "assistant", formatted, model_name="mcp-tool")
+        return TurnResult(
+            response_text=formatted,
+            used_tool=pending.tool_name,
+            latency_ms=result.duration_ms,
+        )
+
+    # ------------------------------------------------------------------
+    # Unified Chat Execution (Sync & Streaming)
+    # ------------------------------------------------------------------
+
+    def handle_input(self, user_text: str, session_id: str | None = None) -> TurnResult:
+        """Process a single user text turn through routing, tools, memory, or local LLM."""
+        session = self.ensure_session(session_id)
+        task_ctx = self.memory.get_task_context(session.id)
+        intent = self.intent_router.route(user_text, discussed_entities=task_ctx.discussed_entities)
+
         if intent.intent_type == IntentType.EMPTY:
             return TurnResult(response_text="")
 
@@ -249,65 +487,45 @@ class JarvisOrchestrator:
             return self._handle_command(intent.command or "", intent.command_args)
 
         if intent.intent_type == IntentType.TOOL_REQUEST and intent.tool_name:
-            tool_result = self.mcp.execute_tool(intent.tool_name, intent.tool_args)
-            self.memory.add_message(self.current_session.id, "user", intent.raw_text)
-            if tool_result.success:
-                formatted = self._format_tool_output(intent.tool_name, tool_result.output)
-            else:
-                formatted = f"I could not run '{intent.tool_name}': {tool_result.error}"
-            self.memory.add_message(
-                self.current_session.id,
-                "assistant",
-                formatted,
-                model_name="mcp-tool",
-            )
-            return TurnResult(
-                response_text=formatted,
-                used_tool=intent.tool_name,
-                latency_ms=tool_result.duration_ms,
-            )
+            return self._run_direct_tool_turn(session.id, intent.raw_text, intent.tool_name, intent.tool_args)
 
-        # Standard local LLM conversation turn
+        # Standard conversational turn with full memory context & structured JSON tool loop
         if not self.model_manager.is_ready:
             return TurnResult(
                 response_text=(
                     "Local LLM is not currently connected. Start Ollama (or verify a local model "
-                    "is installed with 'ollama list'), then run /model refresh."
+                    "is installed with 'ollama list'), then refresh models in Settings or run /model refresh."
                 )
             )
 
+        self._cancel_event.clear()
         task = self.task_manager.begin_task("llm_chat")
         try:
-            self.memory.add_message(self.current_session.id, "user", intent.raw_text)
-
-            active_model = self.model_manager.active_model
-            tool_names = [t.name for t in self.mcp.registry.list_tools()]
-            system_prompt = build_system_prompt(
-                active_model_name=active_model.name if active_model else None,
-                available_tool_names=tool_names,
+            self.memory.add_message(session.id, "user", intent.raw_text)
+            final_text, model_name, latency_ms, tool_events, pending_conf = self._run_llm_with_tools(
+                session_id=session.id,
+                user_text=intent.raw_text,
             )
-            messages = self.memory.to_llm_messages(
-                session_id=self.current_session.id,
-                system_prompt=system_prompt,
-            )
-
-            chat_resp = self.model_manager.chat(messages=messages)
-            reply_text = chat_resp.content or "(The local model returned an empty response.)"
             self.memory.add_message(
-                self.current_session.id,
+                session.id,
                 "assistant",
-                reply_text,
-                model_name=chat_resp.model,
+                final_text,
+                model_name=model_name,
+                metadata={"tool_events": tool_events} if tool_events else None,
             )
+            self._update_task_query_if_substantive(session.id, intent.raw_text)
             self.events.emit(
                 "assistant_response",
-                {"model": chat_resp.model, "latency_ms": chat_resp.latency_ms},
+                {"model": model_name, "latency_ms": latency_ms},
             )
             self.task_manager.finish_task(task, status="completed")
             return TurnResult(
-                response_text=reply_text,
-                model_name=chat_resp.model,
-                latency_ms=chat_resp.latency_ms,
+                response_text=final_text,
+                model_name=model_name,
+                latency_ms=latency_ms,
+                used_tool=tool_events[-1]["tool"] if tool_events else None,
+                pending_confirmation=pending_conf,
+                tool_events=tool_events,
             )
         except LLMProviderError as exc:
             self.task_manager.finish_task(task, status="failed")
@@ -315,7 +533,7 @@ class JarvisOrchestrator:
             return TurnResult(
                 response_text=(
                     f"Could not get a response from local Ollama: {exc}\n"
-                    "Check that Ollama is running and run /status to diagnose."
+                    "Check that Ollama is running and inspect System Status."
                 )
             )
         except Exception as exc:
@@ -323,10 +541,489 @@ class JarvisOrchestrator:
             self.logger.error("Unexpected orchestrator error: %s", exc)
             return TurnResult(response_text=f"Internal error while handling request: {exc}")
 
+    def handle_input_stream(
+        self,
+        user_text: str,
+        session_id: str | None = None,
+        store_user_message: bool = True,
+    ) -> Iterator[dict[str, Any]]:
+        """Yield structured SSE events ('meta', 'tool', 'confirmation', 'token', 'done', 'error')."""
+        session = self.ensure_session(session_id)
+        task_ctx = self.memory.get_task_context(session.id)
+        intent = self.intent_router.route(user_text, discussed_entities=task_ctx.discussed_entities)
+
+        if intent.intent_type == IntentType.EMPTY:
+            yield {"type": "done", "content": "", "session_id": session.id}
+            return
+
+        yield {"type": "meta", "session_id": session.id}
+
+        if intent.intent_type == IntentType.COMMAND:
+            res = self._handle_command(intent.command or "", intent.command_args)
+            yield {"type": "token", "delta": res.response_text}
+            yield {"type": "done", "content": res.response_text, "session_id": session.id}
+            return
+
+        if intent.intent_type == IntentType.TOOL_REQUEST and intent.tool_name:
+            res = self._run_direct_tool_turn(
+                session.id,
+                intent.raw_text,
+                intent.tool_name,
+                intent.tool_args,
+                store_user_message=store_user_message,
+            )
+            if res.tool_events:
+                for ev in res.tool_events:
+                    yield {"type": "tool", **ev}
+            if res.pending_confirmation is not None:
+                yield {
+                    "type": "confirmation",
+                    "confirmation": {
+                        "id": res.pending_confirmation.id,
+                        "tool_name": res.pending_confirmation.tool_name,
+                        "arguments": res.pending_confirmation.arguments,
+                        "summary": res.pending_confirmation.summary,
+                        "warning": res.pending_confirmation.warning,
+                    },
+                }
+            yield {"type": "token", "delta": res.response_text}
+            yield {
+                "type": "done",
+                "content": res.response_text,
+                "session_id": session.id,
+                "used_tool": res.used_tool,
+            }
+            return
+
+        if not self.model_manager.is_ready:
+            offline_msg = (
+                "Local Ollama is not connected or no local model is selected. "
+                "Start Ollama and refresh models in Settings."
+            )
+            yield {"type": "token", "delta": offline_msg}
+            yield {"type": "done", "content": offline_msg, "session_id": session.id}
+            return
+
+        self._cancel_event.clear()
+        try:
+            task = self.task_manager.begin_task("llm_stream")
+        except RuntimeError as exc:
+            yield {"type": "error", "message": str(exc)}
+            return
+
+        started = time.perf_counter()
+        tool_events: list[dict[str, Any]] = []
+        accumulated = ""
+        active_model_name = self.model_manager.active_model.name if self.model_manager.active_model else "ollama"
+
+        try:
+            if store_user_message:
+                self.memory.add_message(session.id, "user", intent.raw_text)
+
+            built = self._build_grounded_context(
+                session_id=session.id,
+                user_text=intent.raw_text,
+                include_current_user_message=not store_user_message,
+            )
+            messages = list(built.llm_messages)
+
+            seen_calls: set[str] = set()
+            for _step in range(_MAX_TOOL_LOOP_STEPS):
+                step_buffer: list[str] = []
+                # Buffer first 24 chars to detect if the model is emitting a <tool_call> block
+                detected_tool_prefix = False
+                streamed_live = False
+
+                for chunk in self.model_manager.chat_stream(
+                    messages=messages,
+                    cancel_event=self._cancel_event,
+                ):
+                    if self._cancel_event.is_set():
+                        break
+                    if chunk.model:
+                        active_model_name = chunk.model
+                    if chunk.delta:
+                        step_buffer.append(chunk.delta)
+                        joined_so_far = "".join(step_buffer)
+                        if not streamed_live:
+                            stripped = joined_so_far.lstrip()
+                            if stripped.startswith("<tool_call"):
+                                detected_tool_prefix = True
+                            elif len(stripped) >= 14 and not "<tool_call".startswith(stripped):
+                                streamed_live = True
+                                yield {"type": "token", "delta": joined_so_far}
+                        else:
+                            yield {"type": "token", "delta": chunk.delta}
+
+                full_step_text = "".join(step_buffer).strip()
+
+                if self._cancel_event.is_set():
+                    accumulated = full_step_text or "(Generation stopped.)"
+                    break
+
+                parsed_call = self._parse_tool_call(full_step_text)
+                if parsed_call is None:
+                    if not streamed_live and full_step_text:
+                        yield {"type": "token", "delta": full_step_text}
+                    accumulated = full_step_text or "(The local model returned an empty response.)"
+                    break
+
+                # Execute validated tool call safely
+                tool_name, tool_args = parsed_call
+                call_sig = f"{tool_name}:{json.dumps(tool_args, sort_keys=True)}"
+                if call_sig in seen_calls:
+                    accumulated = "Stopped repeating the same tool call to avoid an infinite loop."
+                    yield {"type": "token", "delta": accumulated}
+                    break
+                seen_calls.add(call_sig)
+
+                tool_res = self.mcp.execute_tool(tool_name, tool_args, user_confirmed=False)
+                if tool_res.requires_confirmation:
+                    pending = self.create_pending_confirmation(
+                        session_id=session.id,
+                        tool_name=tool_name,
+                        arguments=tool_args,
+                    )
+                    confirm_msg = f"Confirmation required before executing `{tool_name}`: {pending.summary}"
+                    yield {
+                        "type": "confirmation",
+                        "confirmation": {
+                            "id": pending.id,
+                            "tool_name": pending.tool_name,
+                            "arguments": pending.arguments,
+                            "summary": pending.summary,
+                            "warning": pending.warning,
+                        },
+                    }
+                    yield {"type": "token", "delta": confirm_msg}
+                    accumulated = confirm_msg
+                    break
+
+                self._record_tool_in_task_context(session.id, tool_name, tool_args, tool_res)
+                event_entry = {
+                    "tool": tool_name,
+                    "arguments": tool_args,
+                    "success": tool_res.success,
+                    "duration_ms": tool_res.duration_ms,
+                }
+                tool_events.append(event_entry)
+                yield {"type": "tool", **event_entry}
+
+                messages.append({"role": "assistant", "content": full_step_text})
+                tool_payload = (
+                    tool_res.output if tool_res.success else {"error": tool_res.error}
+                )
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"TOOL RESULT for '{tool_name}' (success={tool_res.success}):\n"
+                            f"{json.dumps(tool_payload, ensure_ascii=False)}\n"
+                            "Now answer the user accurately using ONLY verified values from this tool result."
+                        ),
+                    }
+                )
+            else:
+                accumulated = "Reached the maximum tool execution step limit for a single request."
+                yield {"type": "token", "delta": accumulated}
+
+            latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            self.memory.add_message(
+                session.id,
+                "assistant",
+                accumulated,
+                model_name=active_model_name,
+                metadata={"tool_events": tool_events} if tool_events else None,
+            )
+            self._update_task_query_if_substantive(session.id, intent.raw_text)
+            self.task_manager.finish_task(task, status="stopped" if self._cancel_event.is_set() else "completed")
+            yield {
+                "type": "done",
+                "content": accumulated,
+                "session_id": session.id,
+                "model": active_model_name,
+                "latency_ms": latency_ms,
+                "stopped": self._cancel_event.is_set(),
+                "tool_events": tool_events,
+            }
+        except LLMProviderError as exc:
+            self.task_manager.finish_task(task, status="failed")
+            self.logger.error("Streaming LLM error: %s", exc)
+            yield {"type": "error", "message": f"Local Ollama error: {exc}"}
+        except Exception as exc:
+            self.task_manager.finish_task(task, status="failed")
+            self.logger.error("Unexpected streaming error: %s", exc)
+            yield {"type": "error", "message": f"Internal error: {exc}"}
+
+    def regenerate_stream(self, session_id: str) -> Iterator[dict[str, Any]]:
+        """Remove the last assistant reply and regenerate a fresh answer for the last user prompt."""
+        session = self.ensure_session(session_id)
+        self.memory.delete_last_assistant_message(session.id)
+        recent = self.memory.get_recent_messages(session.id, limit=20)
+        last_user = next((m for m in reversed(recent) if m.role == "user"), None)
+        if last_user is None:
+            yield {"type": "error", "message": "No previous user message found to regenerate."}
+            return
+        yield from self.handle_input_stream(
+            user_text=last_user.content,
+            session_id=session.id,
+            store_user_message=False,
+        )
+
+    # ------------------------------------------------------------------
+    # Internal Helpers: Memory Context, Tool Loop, & Formatting
+    # ------------------------------------------------------------------
+
+    def _build_grounded_context(
+        self,
+        session_id: str,
+        user_text: str,
+        include_current_user_message: bool = False,
+    ):
+        active_model = self.model_manager.active_model
+        response_pref = str(
+            self.user_settings.get("model", {}).get("response_preference", "balanced")
+        )
+        base_prompt = build_system_prompt(
+            active_model_name=active_model.name if active_model else None,
+            available_tool_schemas=self.mcp.discover_tools(),
+            response_preference=response_pref,
+        )
+        return self.context_builder.build(
+            session_id=session_id,
+            current_user_text=user_text,
+            base_system_prompt=base_prompt,
+            include_current_user_message=include_current_user_message,
+        )
+
+    def _run_llm_with_tools(
+        self,
+        session_id: str,
+        user_text: str,
+    ) -> tuple[str, str, float, list[dict[str, Any]], PendingConfirmation | None]:
+        started = time.perf_counter()
+        built = self._build_grounded_context(
+            session_id=session_id,
+            user_text=user_text,
+            include_current_user_message=False,
+        )
+        messages = list(built.llm_messages)
+        tool_events: list[dict[str, Any]] = []
+        seen_calls: set[str] = set()
+        last_model = self.model_manager.active_model.name if self.model_manager.active_model else "ollama"
+
+        for _step in range(_MAX_TOOL_LOOP_STEPS):
+            chat_resp = self.model_manager.chat(messages=messages)
+            last_model = chat_resp.model
+            reply_text = chat_resp.content or "(The local model returned an empty response.)"
+            parsed_call = self._parse_tool_call(reply_text)
+            if parsed_call is None:
+                elapsed = round((time.perf_counter() - started) * 1000.0, 2)
+                return reply_text, last_model, elapsed, tool_events, None
+
+            tool_name, tool_args = parsed_call
+            sig = f"{tool_name}:{json.dumps(tool_args, sort_keys=True)}"
+            if sig in seen_calls:
+                elapsed = round((time.perf_counter() - started) * 1000.0, 2)
+                return (
+                    "Stopped repeating the same tool call to prevent a loop.",
+                    last_model,
+                    elapsed,
+                    tool_events,
+                    None,
+                )
+            seen_calls.add(sig)
+
+            tool_res = self.mcp.execute_tool(tool_name, tool_args, user_confirmed=False)
+            if tool_res.requires_confirmation:
+                pending = self.create_pending_confirmation(
+                    session_id=session_id,
+                    tool_name=tool_name,
+                    arguments=tool_args,
+                )
+                elapsed = round((time.perf_counter() - started) * 1000.0, 2)
+                return (
+                    f"Confirmation required before executing `{tool_name}`: {pending.summary}",
+                    last_model,
+                    elapsed,
+                    tool_events,
+                    pending,
+                )
+
+            self._record_tool_in_task_context(session_id, tool_name, tool_args, tool_res)
+            tool_events.append(
+                {
+                    "tool": tool_name,
+                    "arguments": tool_args,
+                    "success": tool_res.success,
+                    "duration_ms": tool_res.duration_ms,
+                }
+            )
+            messages.append({"role": "assistant", "content": reply_text})
+            payload = tool_res.output if tool_res.success else {"error": tool_res.error}
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"TOOL RESULT for '{tool_name}' (success={tool_res.success}):\n"
+                        f"{json.dumps(payload, ensure_ascii=False)}\n"
+                        "Now answer the user accurately using ONLY verified values from this result."
+                    ),
+                }
+            )
+
+        elapsed = round((time.perf_counter() - started) * 1000.0, 2)
+        return (
+            "Reached maximum tool execution steps for one turn.",
+            last_model,
+            elapsed,
+            tool_events,
+            None,
+        )
+
+    def _run_direct_tool_turn(
+        self,
+        session_id: str,
+        user_text: str,
+        tool_name: str,
+        tool_args: dict[str, Any],
+        store_user_message: bool = True,
+    ) -> TurnResult:
+        if store_user_message:
+            self.memory.add_message(session_id, "user", user_text)
+
+        tool_result = self.mcp.execute_tool(tool_name, tool_args, user_confirmed=False)
+        if tool_result.requires_confirmation:
+            pending = self.create_pending_confirmation(
+                session_id=session_id,
+                tool_name=tool_name,
+                arguments=tool_args,
+            )
+            msg = f"Confirmation required before executing `{tool_name}`: {pending.summary}"
+            self.memory.add_message(session_id, "assistant", msg, model_name="mcp-tool")
+            return TurnResult(
+                response_text=msg,
+                used_tool=tool_name,
+                pending_confirmation=pending,
+            )
+
+        self._record_tool_in_task_context(session_id, tool_name, tool_args, tool_result)
+        if tool_result.success:
+            formatted = self._format_tool_output(tool_name, tool_result.output)
+        else:
+            formatted = f"I could not run `{tool_name}`: {tool_result.error}"
+
+        self.memory.add_message(
+            session_id,
+            "assistant",
+            formatted,
+            model_name="mcp-tool",
+        )
+        return TurnResult(
+            response_text=formatted,
+            used_tool=tool_name,
+            latency_ms=tool_result.duration_ms,
+            tool_events=[
+                {
+                    "tool": tool_name,
+                    "arguments": tool_args,
+                    "success": tool_result.success,
+                    "duration_ms": tool_result.duration_ms,
+                }
+            ],
+        )
+
+    def _record_tool_in_task_context(
+        self,
+        session_id: str,
+        tool_name: str,
+        tool_args: dict[str, Any],
+        result: ToolExecutionResult,
+    ) -> None:
+        entities: dict[str, Any] = {}
+        if result.success and tool_name in ("get_top_memory_processes", "get_top_processes"):
+            procs = result.output.get("processes") or []
+            if procs:
+                top = procs[0]
+                entities["top_process"] = {
+                    "pid": top.get("pid"),
+                    "name": top.get("name"),
+                    "ram_mb": top.get("ram_mb"),
+                    "cpu_percent": top.get("cpu_percent"),
+                    "is_critical": top.get("is_critical", False),
+                }
+        elif result.success and tool_name == "inspect_process" and result.output.get("found"):
+            proc = result.output.get("process") or {}
+            entities["top_process"] = {
+                "pid": proc.get("pid"),
+                "name": proc.get("name"),
+                "ram_mb": proc.get("ram_mb"),
+                "is_critical": proc.get("is_critical", False),
+            }
+
+        self.memory.update_task_context(
+            session_id=session_id,
+            last_tool_name=tool_name,
+            last_tool_args=tool_args,
+            last_tool_result=result.output if result.success else {"error": result.error},
+            discussed_entities=entities if entities else None,
+        )
+
+    def _update_task_query_if_substantive(self, session_id: str, user_text: str) -> None:
+        cleaned = user_text.strip()
+        lower = cleaned.lower()
+        meta_phrases = ("try again", "search again", "continue", "make it shorter", "close it")
+        if len(cleaned) >= 4 and not any(p in lower for p in meta_phrases):
+            self.memory.update_task_context(
+                session_id=session_id,
+                last_user_query=cleaned,
+                last_topic=cleaned[:100],
+            )
+
+    @staticmethod
+    def _parse_tool_call(text: str) -> tuple[str, dict[str, Any]] | None:
+        match = _TOOL_CALL_TAG_RE.search(text)
+        if not match:
+            return None
+        try:
+            payload = json.loads(match.group(1))
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        tool_name = str(payload.get("tool") or "").strip()
+        arguments = payload.get("arguments")
+        if not tool_name or not isinstance(arguments, dict):
+            return None
+        return tool_name, arguments
+
+    @staticmethod
+    def _describe_guarded_action(tool_name: str, arguments: dict[str, Any]) -> str:
+        if tool_name == "stop_process":
+            name = arguments.get("process_name") or "process"
+            pid = arguments.get("pid")
+            mode = "force-terminate" if arguments.get("force") else "gracefully close"
+            return f"Attempt to {mode} {name} (PID {pid})."
+        if tool_name == "open_application":
+            return f"Launch approved application '{arguments.get('app_name')}'."
+        if tool_name == "open_website":
+            return f"Open website {arguments.get('url')} in the default browser."
+        if tool_name == "delete_file":
+            return f"Permanently delete file '{arguments.get('path')}'."
+        if tool_name == "rename_file":
+            return f"Rename '{arguments.get('path')}' to '{arguments.get('new_name')}'."
+        if tool_name == "create_text_file":
+            return f"Create text file '{arguments.get('path')}'."
+        return f"Execute guarded tool '{tool_name}' with arguments {arguments}."
+
     def _handle_voice_transcript(self, transcript: str) -> str:
-        """Callback entry point for future local Pipecat voice frames."""
+        """Callback entry point for local voice pipelines."""
         result = self.handle_input(transcript)
         return result.response_text
+
+    # ------------------------------------------------------------------
+    # Slash Commands (Preserved for CLI & Chat Compatibility)
+    # ------------------------------------------------------------------
 
     def _register_commands(self) -> None:
         self.actions.register("/help", "Show available Jarvis commands", self._cmd_help)
@@ -360,32 +1057,33 @@ class JarvisOrchestrator:
         return "\n".join(lines)
 
     def _cmd_status(self, _args: list[str]) -> str:
-        detection = self.model_manager.last_detection or self.model_manager.detect_and_select()
-        sys_info = collect_system_diagnostics()
-        ram_text = f"{sys_info['total_ram_gb']} GB" if sys_info["total_ram_gb"] else "Unknown"
-        session_id = self.current_session.id if self.current_session else "none"
-        msg_count = (
-            len(self.memory.get_recent_messages(session_id, limit=1000))
-            if self.current_session
-            else 0
+        snap = self.get_live_status_snapshot()
+        sys_info = snap["system"]
+        mem = sys_info.get("memory", {})
+        ram_text = (
+            f"{mem['used_gb']} / {mem['total_gb']} GB ({mem['percent']}%)"
+            if mem.get("total_gb")
+            else "Unknown"
         )
-        active = self.model_manager.active_model.name if self.model_manager.active_model else "None"
-        mcp_status = self.mcp.status_summary()
-
+        cpu_text = f"{sys_info['cpu_percent']}%" if sys_info.get("cpu_percent") is not None else "Unavailable"
+        gpu = sys_info.get("gpu", {})
+        gpu_text = (
+            f"{gpu['name']} ({gpu['utilization_percent']}% | VRAM {gpu['vram_used_mb']}/{gpu['vram_total_mb']} MB)"
+            if gpu.get("available")
+            else "Not detected"
+        )
+        session_id = self.current_session.id if self.current_session else "none"
         lines = [
             "Jarvis System Status:",
-            f"  Provider   : {self.llm_client.provider_name} ({'Connected' if detection.service_running else 'Offline'})",
-            f"  Ollama CLI : {detection.ollama_binary_path or 'Not found in PATH'}",
-            f"  Model      : {active}",
-            f"  Installed  : {len(detection.available_models)} local model(s)",
-            f"  Voice      : {self.voice.short_status_label()}",
-            f"  MCP Tools  : {mcp_status['registered_tool_count']} registered ({', '.join(mcp_status['registered_tools'])})",
-            f"  Memory DB  : {self.database.db_path} (session={session_id}, messages={msg_count})",
-            f"  Host       : {sys_info['os']} {sys_info['os_release']} | Python {sys_info['python_version']} | CPUs={sys_info['cpu_count']} | RAM={ram_text}",
-            f"  Startup    : {self._startup_report.startup_ms if self._startup_report else 0.0} ms",
+            f"  Provider   : {self.llm_client.provider_name} ({'Connected' if snap['ollama']['connected'] else 'Offline'})",
+            f"  Model      : {snap['model']['active'] or 'None'} (temp={snap['model']['temperature']})",
+            f"  CPU        : {cpu_text} ({sys_info['cpu_count']} logical cores)",
+            f"  RAM        : {ram_text}",
+            f"  GPU        : {gpu_text}",
+            f"  Voice      : {snap['voice']['summary']}",
+            f"  MCP Tools  : {snap['mcp']['registered_tool_count']} registered",
+            f"  Memory DB  : {snap['memory']['database_path']} (FTS5={'on' if snap['memory']['fts5_enabled'] else 'off'}, session={session_id})",
         ]
-        if detection.error_message:
-            lines.append(f"  Notice     : {detection.error_message}")
         return "\n".join(lines)
 
     def _cmd_model(self, args: list[str]) -> str:
@@ -424,13 +1122,13 @@ class JarvisOrchestrator:
             f"Voice Subsystem: {report['summary']}",
             f"  Master enabled : {report['enabled']}",
             f"  Wake phrase    : {report['wake_phrase']}",
+            f"  Speech speed   : {report['speech_speed']}x",
             f"  Audio backend  : {'sounddevice installed' if report['audio']['sounddevice_installed'] else 'sounddevice not installed'}",
             "  Components:",
         ]
         for comp in report["components"]:
             state = "READY" if comp["ready"] else ("ENABLED (NOT READY)" if comp["enabled"] else "DISABLED")
             lines.append(f"    - {comp['name']} [{comp['engine']}]: {state} — {comp['detail']}")
-        lines.append("Edit config/voice.yaml to configure local Whisper.cpp, Piper, openWakeWord, and Pipecat paths.")
         return "\n".join(lines)
 
     def _cmd_tools(self, _args: list[str]) -> str:
@@ -445,7 +1143,7 @@ class JarvisOrchestrator:
     def _cmd_history(self, _args: list[str]) -> str:
         if self.current_session is None:
             return "No active session."
-        messages = self.memory.get_recent_messages(self.current_session.id, limit=10)
+        messages = self.memory.get_recent_messages(self.current_session.id, limit=12)
         if not messages:
             return "No messages recorded in this session yet."
         lines = [f"Recent history (session {self.current_session.id}):"]
@@ -466,10 +1164,55 @@ class JarvisOrchestrator:
 
     @staticmethod
     def _format_tool_output(tool_name: str, output: dict[str, Any]) -> str:
-        if tool_name == "get_local_time" and "local_time" in output:
-            return f"The current local time is {output['local_time']}."
-        return json.dumps(output, indent=2)
+        if tool_name == "get_local_time":
+            return (
+                f"Current local time: **{output.get('time_12h', output.get('local_time'))}** "
+                f"on **{output.get('day_of_week')}, {output.get('date')}** "
+                f"(`{output.get('local_time')}`)."
+            )
+        if tool_name == "get_memory_usage":
+            if output.get("total_gb") is None:
+                return "I could not read live system RAM telemetry on this host."
+            return (
+                f"**System RAM Usage** *(live local telemetry)*:\n"
+                f"- Used: **{output['used_gb']} GB** / **{output['total_gb']} GB** (**{output['percent']}%**)\n"
+                f"- Available: **{output['available_gb']} GB**"
+            )
+        if tool_name == "get_cpu_usage":
+            cpu = output.get("cpu_percent")
+            if cpu is None:
+                return f"Logical CPU cores detected: **{output.get('logical_cores')}** (live CPU % unavailable)."
+            return f"**CPU Usage** *(live local telemetry)*: **{cpu}%** across **{output.get('logical_cores')}** logical cores."
+        if tool_name == "get_gpu_status":
+            if not output.get("available"):
+                return f"GPU telemetry unavailable: {output.get('detail', 'No supported GPU utility found.')}"
+            return (
+                f"**GPU Status** *(live nvidia-smi telemetry)*:\n"
+                f"- GPU: **{output.get('name')}**\n"
+                f"- Utilization: **{output.get('utilization_percent')}%**\n"
+                f"- VRAM: **{output.get('vram_used_mb')} MB** / **{output.get('vram_total_mb')} MB** ({output.get('vram_percent')}%)\n"
+                f"- Temperature: **{output.get('temperature_c')}°C**"
+            )
+        if tool_name in ("get_top_memory_processes", "get_top_processes"):
+            procs = output.get("processes") or []
+            if not procs:
+                return "No running processes could be retrieved."
+            sort_by = output.get("sort_by", "memory")
+            lines = [f"**Top Processes by {sort_by.upper()}** *(live local system data)*:"]
+            for idx, p in enumerate(procs, start=1):
+                cpu_str = f"{p['cpu_percent']}% CPU" if p.get("cpu_percent") is not None else "CPU N/A"
+                vram_str = f", {p['gpu_vram_mb']} MB VRAM" if p.get("gpu_vram_mb") else ""
+                pub_str = f" · Publisher: {p['publisher']}" if p.get("publisher") else ""
+                crit_str = " [Critical OS Process]" if p.get("is_critical") else ""
+                lines.append(
+                    f"{idx}. **{p['name']}** (PID `{p['pid']}`) — **{p['ram_mb']} MB RAM**, {cpu_str}{vram_str}{pub_str}{crit_str}"
+                )
+            lines.append("\nYou can ask me to inspect a PID or say \"Close it\" to request confirmation for closing the top non-critical application.")
+            return "\n".join(lines)
+        return f"```json\n{json.dumps(output, indent=2)}\n```"
 
     def shutdown(self) -> None:
         self.logger.info("Shutting down Jarvis orchestrator.")
+        self.stop_generation()
+        self.voice.stop_continuous_listening()
         self.database.close()

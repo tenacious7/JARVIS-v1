@@ -61,73 +61,78 @@ export const REFERENCE_REPO_AUDITS: ReferenceRepoAudit[] = [
 export const ARCHITECTURE_STAGES: ArchitectureStage[] = [
   {
     step: '01',
-    title: 'Windows Launcher & Entry Point',
+    title: 'Windows Launcher & Local Entry Point',
     modulePath: 'start.bat · main.py',
-    phaseStatus: 'Implemented in Phase 1',
+    phaseStatus: 'Preserved & Upgraded',
     summary:
-      'Verifies Python and config files, activates .venv (or offers safe first-run setup without downloading AI models), and launches the interactive terminal UI.',
+      'Preserves your exact system-Python start.bat without auto-installing packages or models. main.py launches the local dark desktop Web GUI at 127.0.0.1:8765 by default (--cli and --check preserved).',
   },
   {
     step: '02',
-    title: 'Local Ollama & Qwen Auto-Detection',
-    modulePath: 'core/model_detector.py · ai/ollama_provider.py',
-    phaseStatus: 'Implemented in Phase 1',
+    title: 'Local HTTP/SSE Server & Dark Desktop GUI',
+    modulePath: 'server/web_server.py · web/',
+    phaseStatus: 'Implemented',
     summary:
-      'Checks Ollama CLI and HTTP service dynamically, reads installed models with zero hardcoded names, and applies priority: Previous -> Qwen (smallest footprint first) -> Fallback.',
+      'Zero-dependency Python ThreadingHTTPServer bound strictly to localhost with Origin protection, SSE token streaming, Markdown/code copy UI, live System Status, Top Processes monitor, and Settings.',
   },
   {
     step: '03',
-    title: 'Central Jarvis Orchestrator',
-    modulePath: 'core/orchestrator.py · core/task_manager.py',
-    phaseStatus: 'Implemented in Phase 1',
+    title: 'Ollama Streaming & Dynamic Model Detection',
+    modulePath: 'core/model_detector.py · ai/ollama_provider.py',
+    phaseStatus: 'Upgraded',
     summary:
-      'Single unified controller enforcing a single-active-LLM-session guard (6 GB RAM / 4 GB VRAM safety), intent routing, event dispatching, and startup timing.',
+      'Dynamically detects installed Ollama models (zero auto-downloads), streams NDJSON tokens with cooperative Stop/Regenerate support, and exposes live temperature and model switching.',
   },
   {
     step: '04',
-    title: 'MCP Tools & Default-Deny Security',
-    modulePath: 'mcp/ · security/',
-    phaseStatus: 'Implemented in Phase 1',
+    title: 'Real Conversational Memory & Context Engine',
+    modulePath: 'memory/database.py · memory/context_builder.py',
+    phaseStatus: 'Implemented',
     summary:
-      'Separates tool execution from LLM output, validates argument schemas and shell-injection patterns, blocks arbitrary shell commands, and ships 3 read-only diagnostic tools.',
+      'SQLite WAL + FTS5 full-text retrieval, rolling conversation summaries, conservative user-fact extraction, per-session active entity tracking, and reference resolution ("Try again", "Explain the second one", "Close it").',
   },
   {
     step: '05',
-    title: 'Local SQLite Conversation Memory',
-    modulePath: 'memory/database.py · memory/conversation_memory.py',
-    phaseStatus: 'Implemented in Phase 1',
+    title: 'Windows & MCP Tool Plugins + Two-Stage Security',
+    modulePath: 'agents/ · mcp/ · security/',
+    phaseStatus: 'Implemented',
     summary:
-      'Persists sessions, UTC timestamps, and message turns locally in data/jarvis.db (WAL mode) with keyword retrieval ready for future semantic expansion.',
+      '24 registered tools across System/Process inspection (Authenticode publisher, GPU VRAM, critical OS process protection, two-stage graceful-then-force kill), Desktop/Media, confined File ops, and optional Web Search.',
   },
   {
     step: '06',
-    title: 'Optional Local Voice Interfaces',
+    title: 'Local Voice System (Push-to-Talk, Piper & Wake Word)',
     modulePath: 'voice/ · config/voice.yaml',
-    phaseStatus: 'Interfaces Ready (Optional)',
+    phaseStatus: 'Ready (Manual Model Setup)',
     summary:
-      'Lazy-loaded adapters for Pipecat (local_audio), Whisper.cpp, Piper TTS, and openWakeWord ("Hey Jarvis"). Missing dependencies never crash text mode.',
+      'Browser WAV & local mic push-to-talk via Whisper.cpp, Piper TTS that strips markdown and skips code blocks with immediate interruption, and optional off-by-default "Hey Jarvis" wake word.',
   },
 ];
 
 export const DEPENDENCY_LIST = [
   {
+    name: 'Python Standard Library (3.11+)',
+    scope: 'Core Runtime',
+    purpose: 'Powers local ThreadingHTTPServer, SQLite + FTS5, urllib fallback, and Windows ctypes diagnostics.',
+  },
+  {
     name: 'PyYAML (>=6.0.1)',
-    scope: 'Core (Phase 1)',
+    scope: 'Core (Existing)',
     purpose: 'Loads structured YAML configuration files from config/ (with stdlib fallback).',
   },
   {
     name: 'httpx (>=0.27.0)',
-    scope: 'Core (Phase 1)',
-    purpose: 'Local HTTP client communicating with Ollama at 127.0.0.1:11434 (with urllib fallback).',
+    scope: 'Core (Existing)',
+    purpose: 'Local streaming HTTP client for Ollama at 127.0.0.1:11434 (with urllib streaming fallback).',
   },
   {
-    name: 'pytest (>=8.0.0)',
-    scope: 'Dev & Testing',
-    purpose: 'Runs unit and integration tests for model detection, SQLite, and MCP security.',
+    name: 'psutil (>=5.9.0)',
+    scope: 'Optional Recommended',
+    purpose: 'Improves live per-process CPU, RAM, and executable path inspection on Windows (PowerShell fallback included).',
   },
   {
-    name: 'pipecat-ai / piper-tts / openwakeword / sounddevice',
-    scope: 'Optional (Phase 2+)',
-    purpose: 'Commented out in requirements.txt so text mode stays lightweight on 6 GB RAM hardware.',
+    name: 'sounddevice / piper-tts / openwakeword',
+    scope: 'Optional Voice',
+    purpose: 'Commented out in requirements.txt; never auto-installed. Voice mode reports honest setup instructions when absent.',
   },
 ];
