@@ -325,9 +325,41 @@
               <!-- Stored Remembered Facts -->
               <div class="sub-panel">
                 <div class="sub-panel-header">
-                  <h3>Remembered Facts & Preferences</h3>
+                  <h3>Remembered Facts &amp; Preferences</h3>
                 </div>
                 <div id="memory-facts-list" class="facts-list"></div>
+              </div>
+            </div>
+
+            <!-- Permissions Manager (Full Width) -->
+            <div class="sub-panel" id="permissions-manager-panel">
+              <div class="sub-panel-header">
+                <div>
+                  <h3>Permissions Manager</h3>
+                  <p class="panel-sub-inline">Scoped consents persisted in SQLite across restarts. High-risk actions are never remembered.</p>
+                </div>
+                <button type="button" class="btn-danger-sm" id="btn-clear-permissions">Clear remembered permissions</button>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Scope</th>
+                      <th>Tool</th>
+                      <th>Category</th>
+                      <th>Created</th>
+                      <th>Expiration</th>
+                      <th class="num">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="permissions-table-body">
+                    <tr><td colspan="6" class="empty-cell">No remembered permissions yet.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="permissions-policy-section">
+                <div class="permissions-subheading">High-Risk &amp; Protected Actions (Always Require Confirmation)</div>
+                <div id="high-risk-policies-list" class="policy-list"></div>
               </div>
             </div>
           </div>

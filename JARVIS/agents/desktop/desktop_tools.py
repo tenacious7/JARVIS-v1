@@ -1,7 +1,7 @@
-"""Safe Windows application launcher, folder/file/website opener, and media controls.
+"""Safe Windows application launcher, Spotify controller, folder/file/website opener, and media controls.
 
-All state-changing actions require explicit user confirmation and strictly
-reject arbitrary shell command execution or unsafe URL schemes.
+All state-changing actions go through the three-level permission manager and
+strictly reject arbitrary shell command execution or unsafe URL schemes.
 """
 
 from __future__ import annotations
@@ -14,9 +14,10 @@ import subprocess
 import urllib.parse
 import webbrowser
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from agents import BaseAgentPlugin
+from agents.desktop.spotify_controller import SpotifyController
 from mcp.tool_registry import ToolDefinition
 from security.permission_manager import PermissionTier
 
@@ -54,12 +55,19 @@ _WIN_MEDIA_VK: dict[str, int] = {
 
 
 class DesktopAgentPlugin(BaseAgentPlugin):
-    """Provides safe application listing/launching, opening folders/files/URLs, and media controls."""
+    """Provides safe application launching, real Spotify control, folder/file/URL openers, and media controls."""
 
     domain = "desktop"
 
-    def __init__(self, approved_directories: list[Path]) -> None:
+    def __init__(
+        self,
+        approved_directories: list[Path],
+        spotify_controller: SpotifyController | None = None,
+        favourite_playlist_provider: Callable[[], str] | None = None,
+    ) -> None:
         self._approved_dirs = [p.resolve() for p in approved_directories]
+        self.spotify = spotify_controller or SpotifyController()
+        self._favourite_playlist_provider = favourite_playlist_provider
 
     def _is_inside_approved_dirs(self, target: Path) -> bool:
         resolved = target.resolve()
@@ -85,17 +93,37 @@ class DesktopAgentPlugin(BaseAgentPlugin):
             ),
             ToolDefinition(
                 name="open_application",
-                description="Launch an approved local desktop application (requires user confirmation).",
+                description="Launch an approved local desktop application (Level 1 Low Risk; remembered per app after consent).",
                 parameters={
-                    "app_name": {"type": "string", "required": True, "description": "Application name (e.g., notepad, calculator, chrome)."},
+                    "app_name": {"type": "string", "required": True, "description": "Application name (e.g., notepad, calculator, spotify, chrome)."},
                 },
                 permission_tier=PermissionTier.REQUIRES_CONFIRMATION,
                 source="desktop",
                 handler=self.tool_open_application,
             ),
             ToolDefinition(
+                name="spotify_control",
+                description=(
+                    "Control local Spotify playback with real Windows media-session verification "
+                    "(open, play, pause, resume, next, previous, play_song, play_artist, play_playlist, "
+                    "play_liked, play_favourite, volume_up, volume_down, mute, status)."
+                ),
+                parameters={
+                    "action": {
+                        "type": "string",
+                        "required": True,
+                        "description": "Spotify action (open, play, pause, resume, next, previous, play_song, play_artist, play_playlist, play_liked, play_favourite, volume_up, volume_down, mute, status).",
+                    },
+                    "query": {"type": "string", "required": False, "description": "Optional song, artist, playlist name, or Spotify playlist link."},
+                    "steps": {"type": "integer", "required": False, "description": "Volume step count (1-10)."},
+                },
+                permission_tier=PermissionTier.REQUIRES_CONFIRMATION,
+                source="desktop",
+                handler=self.tool_spotify_control,
+            ),
+            ToolDefinition(
                 name="open_folder",
-                description="Open an approved local folder in File Explorer (requires user confirmation).",
+                description="Open an approved local folder in File Explorer (Level 2 Medium Risk).",
                 parameters={
                     "path": {"type": "string", "required": True, "description": "Folder path within approved directories."},
                 },
@@ -105,7 +133,7 @@ class DesktopAgentPlugin(BaseAgentPlugin):
             ),
             ToolDefinition(
                 name="open_file",
-                description="Open a file within approved directories using its default desktop app (requires confirmation).",
+                description="Open a file within approved directories using its default desktop app (Level 2 Medium Risk).",
                 parameters={
                     "path": {"type": "string", "required": True, "description": "File path within approved directories."},
                 },
@@ -115,7 +143,7 @@ class DesktopAgentPlugin(BaseAgentPlugin):
             ),
             ToolDefinition(
                 name="open_website",
-                description="Open an http:// or https:// website URL in the default browser (requires confirmation).",
+                description="Open an http:// or https:// website URL in the default browser (Level 1 Low Risk).",
                 parameters={
                     "url": {"type": "string", "required": True, "description": "Valid http:// or https:// URL."},
                 },
@@ -125,7 +153,7 @@ class DesktopAgentPlugin(BaseAgentPlugin):
             ),
             ToolDefinition(
                 name="media_control",
-                description="Control media playback or system volume (play, pause, next, previous, volume_up, volume_down, mute).",
+                description="Control system media playback or volume (play, pause, next, previous, volume_up, volume_down, mute).",
                 parameters={
                     "action": {"type": "string", "required": True, "description": "Media action name."},
                     "steps": {"type": "integer", "required": False, "description": "Repeat count for volume adjustments (1-10)."},
@@ -136,8 +164,7 @@ class DesktopAgentPlugin(BaseAgentPlugin):
             ),
         ]
 
-    @staticmethod
-    def tool_list_installed_apps(args: dict[str, Any]) -> dict[str, Any]:
+    def tool_list_installed_apps(self, args: dict[str, Any]) -> dict[str, Any]:
         filter_q = str(args.get("filter") or "").strip().lower()
         discovered: dict[str, str] = {}
 
@@ -147,6 +174,10 @@ class DesktopAgentPlugin(BaseAgentPlugin):
                 if found:
                     discovered[alias] = found
                     break
+
+        sp_install = self.spotify.detect_installation()
+        if sp_install.installed:
+            discovered["spotify"] = sp_install.executable_path or "spotify:"
 
         if platform.system() == "Windows":
             start_dirs = [
@@ -181,8 +212,7 @@ class DesktopAgentPlugin(BaseAgentPlugin):
             "applications": items,
         }
 
-    @staticmethod
-    def tool_open_application(args: dict[str, Any]) -> dict[str, Any]:
+    def tool_open_application(self, args: dict[str, Any]) -> dict[str, Any]:
         app_name = str(args["app_name"]).strip().lower()
         candidates = APPROVED_WINDOWS_APPS.get(app_name)
         if not candidates:
@@ -190,6 +220,18 @@ class DesktopAgentPlugin(BaseAgentPlugin):
                 f"Application '{app_name}' is not in the approved launcher allowlist. "
                 f"Approved names: {', '.join(sorted(APPROVED_WINDOWS_APPS.keys()))}"
             )
+
+        # Dedicated reliable launcher for Spotify (AppData, WindowsApps, or UWP URI)
+        if app_name == "spotify":
+            install = self.spotify.detect_installation()
+            ok, detail = self.spotify.launch_spotify(install)
+            return {
+                "source_type": "local_system",
+                "opened": ok,
+                "app_name": "spotify",
+                "target": install.executable_path or ("spotify:" if install.method == "uri" else None),
+                "detail": detail,
+            }
 
         for cand in candidates:
             if cand.endswith(":") and platform.system() == "Windows":
@@ -200,12 +242,61 @@ class DesktopAgentPlugin(BaseAgentPlugin):
                 subprocess.Popen([resolved], shell=False)
                 return {"source_type": "local_system", "opened": True, "app_name": app_name, "target": resolved}
 
+        # Check common Windows install folders for browsers/editors not on PATH
+        if platform.system() == "Windows":
+            win_extra = self._find_windows_common_app(app_name)
+            if win_extra:
+                subprocess.Popen([win_extra], shell=False)
+                return {"source_type": "local_system", "opened": True, "app_name": app_name, "target": win_extra}
+
         return {
             "source_type": "local_system",
             "opened": False,
             "app_name": app_name,
             "detail": f"Approved application '{app_name}' was not found on this machine.",
         }
+
+    @staticmethod
+    def _find_windows_common_app(app_name: str) -> str | None:
+        pf = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+        pf86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+        local = Path(os.environ.get("LOCALAPPDATA", ""))
+        extra_paths: dict[str, list[Path]] = {
+            "chrome": [
+                pf / "Google" / "Chrome" / "Application" / "chrome.exe",
+                pf86 / "Google" / "Chrome" / "Application" / "chrome.exe",
+                local / "Google" / "Chrome" / "Application" / "chrome.exe",
+            ],
+            "edge": [
+                pf86 / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+                pf / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+            ],
+            "firefox": [
+                pf / "Mozilla Firefox" / "firefox.exe",
+                pf86 / "Mozilla Firefox" / "firefox.exe",
+            ],
+            "vscode": [local / "Programs" / "Microsoft VS Code" / "Code.exe"],
+            "vs code": [local / "Programs" / "Microsoft VS Code" / "Code.exe"],
+            "vlc": [pf / "VideoLAN" / "VLC" / "vlc.exe", pf86 / "VideoLAN" / "VLC" / "vlc.exe"],
+        }
+        for cand in extra_paths.get(app_name, []):
+            if cand.exists() and cand.is_file():
+                return str(cand)
+        return None
+
+    def tool_spotify_control(self, args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args["action"]).strip().lower()
+        query = str(args.get("query") or "").strip()
+        steps = int(args.get("steps", 2))
+        favourite = ""
+        if self._favourite_playlist_provider is not None:
+            favourite = (self._favourite_playlist_provider() or "").strip()
+        return self.spotify.execute(
+            action=action,
+            query=query,
+            steps=steps,
+            favourite_playlist=favourite,
+        )
 
     def tool_open_folder(self, args: dict[str, Any]) -> dict[str, Any]:
         target = Path(str(args["path"])).expanduser().resolve()

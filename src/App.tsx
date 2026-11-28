@@ -59,12 +59,12 @@ const INITIAL_TERMINAL: TerminalLine[] = [
       '[ OLLAMA ] Connected (local 127.0.0.1:11434)',
       '[ MODEL  ] qwen2.5:3b (Auto-detected Qwen model)',
       '[ VOICE  ] Disabled (Push-to-Talk & Piper optional)',
-      '[ MCP    ] Initialized (24 registered tools)',
-      '[ MEMORY ] SQLite + FTS5 conversational memory ready',
+      '[ MCP    ] Initialized (26 registered tools)',
+      '[ MEMORY ] SQLite + FTS5 conversational memory & persistent permissions ready',
       '[ WEB UI ] http://127.0.0.1:8765 (default mode; --cli for terminal)',
       '',
       '----------------------------------------',
-      'Jarvis is ready. Type /help, /status, /model, /voice, /tools, or /exit.',
+      'Jarvis is ready. Type /help, /status, /model, /voice, /tools, /permissions, or /exit.',
     ].join('\n'),
   },
 ];
@@ -132,10 +132,11 @@ export default function App() {
         '  /status    - Display Ollama, model, MCP, memory, and host status',
         '  /model     - Inspect local models, refresh detection (/model refresh), or switch (/model <name>)',
         '  /voice     - Inspect optional local voice subsystem configuration',
-        '  /tools     - List registered MCP tools and security tiers',
-        '  /history   - Show recent messages saved in SQLite for this session',
-        '  /clear     - Clear messages from the current session',
-        '  /exit      - Exit Jarvis cleanly',
+        '  /tools       - List registered MCP tools and security tiers',
+        '  /permissions - Inspect remembered permissions (revoke via Settings -> Permissions)',
+        '  /history     - Show recent messages saved in SQLite for this session',
+        '  /clear       - Clear messages from the current session',
+        '  /exit        - Exit Jarvis cleanly',
       ].join('\n');
     } else if (cmd === '/status') {
       reply = [
@@ -144,8 +145,8 @@ export default function App() {
         '  Model      : qwen2.5:3b',
         '  Web GUI    : http://127.0.0.1:8765 (Localhost only)',
         '  Voice      : Push-to-Talk / Piper / Wake Word (manual model setup)',
-        '  MCP Tools  : 24 registered (System, Processes, Desktop/Media, Files, Web)',
-        `  Memory DB  : JARVIS\\data\\jarvis.db (SQLite + FTS5, messages=${simHistory.length})`,
+        '  MCP Tools  : 26 registered (System, Processes, Desktop/Spotify, Confined Files, Web)',
+        `  Memory DB  : JARVIS\\data\\jarvis.db (SQLite + FTS5 + Persistent Permissions, messages=${simHistory.length})`,
         '  Host       : Dynamic OS CPU / RAM / NVIDIA GTX 1650 VRAM detection',
       ].join('\n');
     } else if (cmd.startsWith('/model')) {
@@ -162,12 +163,19 @@ export default function App() {
         '  Text-to-Speech : Piper ONNX (strips markdown & skips code blocks)',
         '  Wake Word      : openWakeWord ("Hey Jarvis", off by default)',
       ].join('\n');
+    } else if (cmd === '/permissions') {
+      reply = [
+        'Three-Level Permission Policy:',
+        '  Level 1 (Low Risk)    : Remembered per narrow scope after first approval (revocable)',
+        '  Level 2 (Medium Risk) : Confirmed each time unless narrow time-limited consent chosen',
+        '  Level 3 (High Risk)   : Always confirmed immediately before execution; never remembered',
+      ].join('\n');
     } else if (cmd === '/tools') {
       reply = [
-        'Registered MCP Tools (24):',
+        'Registered MCP Tools (26):',
         '  System & Process : get_local_time, get_system_summary, get_memory_usage, get_cpu_usage, get_gpu_status, get_disk_usage, get_top_memory_processes, get_top_processes, inspect_process, stop_process [confirm]',
-        '  Desktop & Media  : list_installed_apps, open_application [confirm], open_folder [confirm], open_file [confirm], open_website [confirm], media_control',
-        '  Confined Files   : list_files, search_files, read_text_file, create_text_file [confirm], rename_file [confirm], delete_file [confirm]',
+        '  Desktop & Media  : list_installed_apps, open_application [confirm], open_folder [confirm], open_file [confirm], open_website [confirm], media_control, spotify_control [confirm]',
+        '  Confined Files   : list_files, search_files, read_text_file, create_text_file [confirm], rename_file [confirm], move_file [confirm], delete_file [high-risk confirm]',
         '  Optional Web     : web_search (off by default, tagged online_search)',
       ].join('\n');
     } else if (cmd === '/history') {
@@ -279,7 +287,7 @@ export default function App() {
             </div>
             <div className="flex justify-between">
               <span>Unit Tests</span>
-              <span className="text-emerald-700">22 / 22 Passed</span>
+              <span className="text-emerald-700">32 / 32 Passed</span>
             </div>
           </div>
         </div>
@@ -314,7 +322,7 @@ export default function App() {
                   Local-First Personal AI Assistant for Windows
                 </h1>
                 <p className="text-sm lg:text-base text-slate-600 max-w-3xl leading-relaxed">
-                  Built on your existing <code className="text-xs bg-slate-100 px-1.5 py-0.5 rounded">JARVIS/</code> foundation with a lightweight dark desktop Web GUI (<code className="text-xs bg-slate-100 px-1.5 py-0.5 rounded">127.0.0.1:8765</code>), SQLite FTS5 conversational memory and reference resolution, local Push-to-Talk/Piper/Wake-Word voice interfaces, and 24 guarded Windows &amp; MCP tools.
+                  Built on your existing <code className="text-xs bg-slate-100 px-1.5 py-0.5 rounded">JARVIS/</code> foundation with a lightweight dark desktop Web GUI (<code className="text-xs bg-slate-100 px-1.5 py-0.5 rounded">127.0.0.1:8765</code>), SQLite FTS5 conversational memory, three-level persistent permissions with a single-execution confirmation state machine, local Windows Spotify playback verification, and 26 guarded Windows &amp; MCP tools.
                 </p>
               </section>
 
@@ -322,23 +330,23 @@ export default function App() {
               <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 <div className="bg-white border border-slate-200 rounded-lg p-5">
                   <div className="text-xs text-slate-500">Desktop Web GUI</div>
-                  <div className="mt-1.5 text-lg font-semibold text-slate-900">SSE Streaming UI</div>
+                  <div className="mt-1.5 text-lg font-semibold text-slate-900">SSE + Permissions UI</div>
                   <div className="mt-1 text-xs text-slate-500">127.0.0.1:8765 · Zero Electron bloat</div>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-lg p-5">
-                  <div className="text-xs text-slate-500">Conversational Memory</div>
-                  <div className="mt-1.5 text-lg font-semibold text-slate-900">SQLite + FTS5</div>
-                  <div className="mt-1 text-xs text-slate-500">Summaries, facts &amp; reference resolution</div>
+                  <div className="text-xs text-slate-500">Permission Engine</div>
+                  <div className="mt-1.5 text-lg font-semibold text-slate-900">3-Level SQLite Consent</div>
+                  <div className="mt-1 text-xs text-slate-500">Narrow scopes, revocation &amp; audit log</div>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-lg p-5">
                   <div className="text-xs text-slate-500">Windows &amp; MCP Tools</div>
-                  <div className="mt-1.5 text-lg font-semibold text-slate-900">24 Guarded Tools</div>
-                  <div className="mt-1 text-xs text-slate-500">Two-stage confirmations &amp; path confinement</div>
+                  <div className="mt-1.5 text-lg font-semibold text-slate-900">26 Guarded Tools</div>
+                  <div className="mt-1 text-xs text-slate-500">Spotify GSMTC verify &amp; path confinement</div>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-lg p-5">
                   <div className="text-xs text-slate-500">Verification</div>
                   <div className="mt-1.5 text-lg font-semibold text-emerald-700 font-mono tabular-nums">
-                    22 / 22 Tests OK
+                    32 / 32 Tests OK
                   </div>
                   <div className="mt-1 text-xs text-slate-500">Executed in Python 3.11.2</div>
                 </div>
@@ -641,7 +649,7 @@ python main.py --cli
 # Non-interactive startup diagnostics:
 python main.py --check
 
-# Run full test suite (22 tests):
+# Run full test suite (32 tests):
 python -m unittest discover -s tests -v`}
                   </pre>
                 </section>

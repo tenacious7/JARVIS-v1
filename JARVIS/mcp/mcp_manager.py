@@ -1,8 +1,8 @@
-"""Central MCP integration manager registering all verified Phase 1 & Phase 2+ tools.
+"""Central MCP integration manager registering all verified local & Windows tools.
 
-Bridges built-in system, desktop, confined file, and optional web search tools
+Bridges built-in system, desktop/Spotify, confined file, and optional web search tools
 plus future external MCP stdio/SSE servers under a unified discovery and
-security-validated execution interface.
+three-level permission-validated execution interface.
 """
 
 from __future__ import annotations
@@ -10,9 +10,10 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from agents.desktop.desktop_tools import DesktopAgentPlugin
+from agents.desktop.spotify_controller import SpotifyController
 from agents.files.file_tools import FileAgentPlugin
 from agents.system.system_tools import SystemAgentPlugin
 from agents.web.search_tools import WebSearchAgentPlugin
@@ -42,6 +43,8 @@ class MCPManager:
         project_root: Path | None = None,
         approved_directories: list[Path] | None = None,
         internet_search_enabled: bool = True,
+        spotify_controller: SpotifyController | None = None,
+        favourite_playlist_provider: Callable[[], str] | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._logger = logger or logging.getLogger("jarvis.mcp")
@@ -49,6 +52,9 @@ class MCPManager:
         self._project_root = (project_root or Path.cwd()).resolve()
         default_workspace = self._project_root / "data" / "workspace"
         self._approved_directories = list(approved_directories or [default_workspace])
+        self._spotify_controller = spotify_controller
+        self._favourite_playlist_provider = favourite_playlist_provider
+        self.desktop_plugin: DesktopAgentPlugin | None = None
         self.web_plugin = WebSearchAgentPlugin(enabled=internet_search_enabled)
         self.registry = ToolRegistry()
         self.executor = ToolExecutor(
@@ -73,9 +79,14 @@ class MCPManager:
             return
 
         default_workspace = self._project_root / "data" / "workspace"
+        self.desktop_plugin = DesktopAgentPlugin(
+            approved_directories=self._approved_directories,
+            spotify_controller=self._spotify_controller,
+            favourite_playlist_provider=self._favourite_playlist_provider,
+        )
         plugins = [
             SystemAgentPlugin(),
-            DesktopAgentPlugin(approved_directories=self._approved_directories),
+            self.desktop_plugin,
             FileAgentPlugin(
                 approved_directories=self._approved_directories,
                 default_workspace=default_workspace,

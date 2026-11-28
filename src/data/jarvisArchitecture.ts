@@ -93,11 +93,11 @@ export const ARCHITECTURE_STAGES: ArchitectureStage[] = [
   },
   {
     step: '05',
-    title: 'Windows & MCP Tool Plugins + Two-Stage Security',
-    modulePath: 'agents/ · mcp/ · security/',
-    phaseStatus: 'Implemented',
+    title: 'Three-Level Permissions, Confirmation State Machine & 26 MCP Tools',
+    modulePath: 'security/ · core/confirmation_manager.py · agents/ · mcp/',
+    phaseStatus: 'Phase 4 Upgraded',
     summary:
-      '24 registered tools across System/Process inspection (Authenticode publisher, GPU VRAM, critical OS process protection, two-stage graceful-then-force kill), Desktop/Media, confined File ops, and optional Web Search.',
+      '26 registered tools with unique pending action IDs (direct single-execution confirmation without LLM loops), SQLite-persisted narrow consent & GUI Permissions Manager, high-risk non-rememberable guards, Windows Spotify URI + GSMTC playback verification, and confined file operations.',
   },
   {
     step: '06',

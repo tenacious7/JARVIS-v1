@@ -260,6 +260,10 @@ class JarvisRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(self.orchestrator.voice.detailed_report())
                 return
 
+            if path == "/api/permissions":
+                self._send_json(self.orchestrator.list_granted_permissions_snapshot())
+                return
+
             if path == "/api/tools":
                 self._send_json({"tools": self.orchestrator.mcp.discover_tools()})
                 return
@@ -333,19 +337,15 @@ class JarvisRequestHandler(BaseHTTPRequestHandler):
                 cid = path[len("/api/confirmations/") :].strip("/")
                 body = self._read_json_body()
                 approved = bool(body.get("approved", False))
-                result = self.orchestrator.resolve_confirmation(cid, approved=approved)
+                remember_arg = body.get("remember", None)
+                remember = bool(remember_arg) if remember_arg is not None else None
+                result = self.orchestrator.resolve_confirmation(cid, approved=approved, remember=remember)
                 payload: dict[str, Any] = {
                     "response": result.response_text,
                     "used_tool": result.used_tool,
                 }
                 if result.pending_confirmation is not None:
-                    payload["confirmation"] = {
-                        "id": result.pending_confirmation.id,
-                        "tool_name": result.pending_confirmation.tool_name,
-                        "arguments": result.pending_confirmation.arguments,
-                        "summary": result.pending_confirmation.summary,
-                        "warning": result.pending_confirmation.warning,
-                    }
+                    payload["confirmation"] = result.pending_confirmation.to_public_dict()
                 self._send_json(payload)
                 return
 
@@ -419,18 +419,9 @@ class JarvisRequestHandler(BaseHTTPRequestHandler):
                     session_id=session.id,
                     tool_name="stop_process",
                     arguments={"pid": pid, "process_name": name, "force": False},
+                    originating_request=f"Stop process {name} (PID {pid}) from System Status",
                 )
-                self._send_json(
-                    {
-                        "confirmation": {
-                            "id": pending.id,
-                            "tool_name": pending.tool_name,
-                            "arguments": pending.arguments,
-                            "summary": pending.summary,
-                            "warning": pending.warning,
-                        }
-                    }
-                )
+                self._send_json({"confirmation": pending.to_public_dict()})
                 return
 
             self._send_json({"error": "Unknown API endpoint."}, status=HTTPStatus.NOT_FOUND)
@@ -511,6 +502,20 @@ class JarvisRequestHandler(BaseHTTPRequestHandler):
                 return
             deleted = self.orchestrator.memory.delete_fact(int(raw_id))
             self._send_json({"deleted": deleted, "id": int(raw_id)})
+            return
+
+        if path == "/api/permissions":
+            cleared = self.orchestrator.permission_store.clear_permissions()
+            self._send_json({"cleared": cleared})
+            return
+
+        if path.startswith("/api/permissions/"):
+            raw_id = path[len("/api/permissions/") :].strip("/")
+            if not raw_id.isdigit():
+                self._send_json({"error": "Invalid permission ID."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            revoked = self.orchestrator.permission_store.revoke_permission(int(raw_id))
+            self._send_json({"revoked": revoked, "id": int(raw_id)})
             return
 
         self._send_json({"error": "Unknown API endpoint."}, status=HTTPStatus.NOT_FOUND)

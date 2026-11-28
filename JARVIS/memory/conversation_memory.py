@@ -414,6 +414,27 @@ class ConversationMemory:
         assert row is not None
         return self._row_to_fact(row)
 
+    def set_fact(
+        self,
+        fact_key: str,
+        fact_value: str,
+        category: str = "preference",
+        source_session_id: str | None = None,
+    ) -> UserFact:
+        return self.upsert_fact(
+            fact_key=fact_key,
+            fact_value=fact_value,
+            category=category,
+            source_session_id=source_session_id,
+        )
+
+    def get_fact(self, fact_key: str) -> UserFact | None:
+        clean_key = fact_key.strip().lower()[:80]
+        if not clean_key:
+            return None
+        row = self._db.fetchone("SELECT * FROM user_facts WHERE fact_key = ?", (clean_key,))
+        return self._row_to_fact(row) if row is not None else None
+
     def list_facts(self, limit: int = 50) -> list[UserFact]:
         rows = self._db.fetchall(
             "SELECT * FROM user_facts ORDER BY updated_at DESC LIMIT ?",

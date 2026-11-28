@@ -113,8 +113,19 @@ class FileAgentPlugin(BaseAgentPlugin):
                 handler=self.tool_rename_file,
             ),
             ToolDefinition(
+                name="move_file",
+                description="Move a file to another location inside approved directories (Level 2 Medium Risk).",
+                parameters={
+                    "path": {"type": "string", "required": True, "description": "Existing source file path."},
+                    "destination_path": {"type": "string", "required": True, "description": "Destination file or folder path inside approved dirs."},
+                },
+                permission_tier=PermissionTier.REQUIRES_CONFIRMATION,
+                source="files",
+                handler=self.tool_move_file,
+            ),
+            ToolDefinition(
                 name="delete_file",
-                description="Delete a single file inside an approved directory (requires explicit user confirmation).",
+                description="Permanently delete a single file inside an approved directory (Level 3 High Risk — always confirmed).",
                 parameters={
                     "path": {"type": "string", "required": True, "description": "Existing file path to delete."},
                 },
@@ -221,6 +232,25 @@ class FileAgentPlugin(BaseAgentPlugin):
         return {
             "source_type": "local_system",
             "renamed": True,
+            "old_path": str(source),
+            "new_path": str(dest),
+        }
+
+    def tool_move_file(self, args: dict[str, Any]) -> dict[str, Any]:
+        source = self._resolve_confined(args["path"])
+        if not source.exists() or not source.is_file():
+            raise FileNotFoundError(f"Source file not found: {source}")
+
+        dest_raw = self._resolve_confined(args["destination_path"])
+        dest = (dest_raw / source.name) if dest_raw.is_dir() else dest_raw
+        dest = self._resolve_confined(str(dest))
+        if dest.exists():
+            raise FileExistsError(f"Destination already exists: {dest}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        source.rename(dest)
+        return {
+            "source_type": "local_system",
+            "moved": True,
             "old_path": str(source),
             "new_path": str(dest),
         }

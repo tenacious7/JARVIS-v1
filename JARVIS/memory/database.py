@@ -102,6 +102,46 @@ class LocalDatabase:
                 """
             )
 
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS granted_permissions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tool_name TEXT NOT NULL,
+                    scope_key TEXT NOT NULL,
+                    scope_label TEXT NOT NULL,
+                    risk_level TEXT NOT NULL CHECK(risk_level IN ('low', 'medium')),
+                    arguments_json TEXT DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT,
+                    last_used_at TEXT,
+                    revoked_at TEXT,
+                    UNIQUE(tool_name, scope_key)
+                )
+                """
+            )
+
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_granted_permissions_lookup
+                ON granted_permissions(tool_name, scope_key, revoked_at)
+                """
+            )
+
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS permission_audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    action_type TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    scope_key TEXT DEFAULT '',
+                    risk_level TEXT DEFAULT '',
+                    pending_action_id TEXT DEFAULT '',
+                    detail TEXT DEFAULT ''
+                )
+                """
+            )
+
         self._initialize_fts5()
 
     def _ensure_column(self, table: str, column: str, definition: str) -> None:

@@ -82,6 +82,9 @@
     setInternetSearch: document.getElementById("set-internet-search"),
     setOpenBrowser: document.getElementById("set-open-browser"),
     memoryFactsList: document.getElementById("memory-facts-list"),
+    permissionsTableBody: document.getElementById("permissions-table-body"),
+    highRiskPoliciesList: document.getElementById("high-risk-policies-list"),
+    btnClearPermissions: document.getElementById("btn-clear-permissions"),
     // Modal
     modalBackdrop: document.getElementById("modal-backdrop"),
     modalTitle: document.getElementById("modal-title"),
@@ -531,13 +534,31 @@
   }
 
   function buildConfirmationCard(conf) {
+    const risk = String(conf.risk_level || "medium").toLowerCase();
     const card = document.createElement("div");
-    card.className = "confirmation-card";
+    card.className = `confirmation-card risk-${risk}`;
+
+    const headerRow = document.createElement("div");
+    headerRow.className = "confirmation-header-row";
 
     const title = document.createElement("div");
     title.className = "confirmation-title";
-    title.textContent = `Approval required: ${conf.tool_name}`;
-    card.appendChild(title);
+    title.textContent = `Confirmation required: ${conf.tool_name}`;
+
+    const badge = document.createElement("span");
+    badge.className = `risk-tag ${risk}`;
+    badge.textContent = `${risk} risk`;
+
+    headerRow.appendChild(title);
+    headerRow.appendChild(badge);
+    card.appendChild(headerRow);
+
+    if (conf.scope_label) {
+      const scopeEl = document.createElement("div");
+      scopeEl.className = "confirmation-scope";
+      scopeEl.textContent = `Scope: ${conf.scope_label} · Action ID: ${conf.id}`;
+      card.appendChild(scopeEl);
+    }
 
     const summary = document.createElement("div");
     summary.className = "confirmation-summary";
@@ -551,13 +572,30 @@
       card.appendChild(warn);
     }
 
+    let rememberCheckbox = null;
+    if (conf.can_remember && risk !== "high") {
+      const remLabel = document.createElement("label");
+      remLabel.className = "confirmation-remember-row";
+      rememberCheckbox = document.createElement("input");
+      rememberCheckbox.type = "checkbox";
+      rememberCheckbox.checked = risk === "low";
+      const remText = document.createElement("span");
+      remText.textContent =
+        risk === "low"
+          ? `Remember permission for "${conf.scope_label || conf.tool_name}" (revocable in Settings)`
+          : `Remember narrowly scoped permission for 24 hours`;
+      remLabel.appendChild(rememberCheckbox);
+      remLabel.appendChild(remText);
+      card.appendChild(remLabel);
+    }
+
     const btnRow = document.createElement("div");
     btnRow.className = "confirmation-actions";
 
     const approveBtn = document.createElement("button");
     approveBtn.type = "button";
-    approveBtn.className = "btn-primary";
-    approveBtn.textContent = "Approve & execute";
+    approveBtn.className = risk === "high" ? "btn-danger-sm" : "btn-primary";
+    approveBtn.textContent = risk === "high" ? "Confirm High-Risk Action" : "Approve & execute";
 
     const rejectBtn = document.createElement("button");
     rejectBtn.type = "button";
@@ -565,12 +603,30 @@
     rejectBtn.textContent = "Cancel";
 
     const resolveChoice = async (approved) => {
+      // Display clear modal dialog for medium- and high-risk approvals
+      if (approved && (risk === "medium" || risk === "high")) {
+        const dialog = await openModal({
+          title: risk === "high" ? "Confirm High-Risk Operation" : "Confirm Medium-Risk Operation",
+          body: `${conf.summary}${conf.warning ? `\n\n${conf.warning}` : ""}\n\nScope: ${conf.scope_label || conf.tool_name}`,
+          confirmLabel: risk === "high" ? "Execute High-Risk Action" : "Confirm & Execute",
+          danger: risk === "high",
+        });
+        if (!dialog.confirmed) return;
+      }
+
       approveBtn.disabled = true;
       rejectBtn.disabled = true;
+      const remember = rememberCheckbox ? Boolean(rememberCheckbox.checked) : false;
       try {
         const data = await apiJson(`/api/confirmations/${encodeURIComponent(conf.id)}`, {
           method: "POST",
-          body: JSON.stringify({ approved }),
+          body: JSON.stringify({ approved, remember }),
+        });
+        // Detach confirmation from its message so re-renders never resurrect an executed prompt
+        state.messages.forEach((m) => {
+          if (m.confirmation && m.confirmation.id === conf.id) {
+            m.confirmation = null;
+          }
         });
         card.remove();
         state.messages.push({
@@ -581,6 +637,8 @@
         });
         renderMessages();
       } catch (err) {
+        approveBtn.disabled = false;
+        rejectBtn.disabled = false;
         state.messages.push({
           role: "assistant",
           content: `Error resolving confirmation: ${err.message}`,
@@ -709,6 +767,11 @@
     if (!state.activeSessionId) {
       await createNewConversation();
     }
+
+    // Clear previously shown inline confirmation cards if user typed a reply so stale cards don't linger
+    state.messages.forEach((m) => {
+      if (m.confirmation) m.confirmation = null;
+    });
 
     state.messages.push({
       role: "user",
@@ -1108,10 +1171,11 @@
      ============================================================ */
 
   async function loadSettingsView() {
-    const [settingsData, statusData, memoryData] = await Promise.all([
+    const [settingsData, statusData, memoryData, permData] = await Promise.all([
       apiJson("/api/settings"),
       apiJson("/api/status"),
       apiJson("/api/memory"),
+      apiJson("/api/permissions"),
     ]);
     state.settings = settingsData.settings;
     state.status = statusData;
@@ -1160,6 +1224,60 @@
     el.setOpenBrowser.checked = Boolean(s.startup?.open_browser_on_launch ?? true);
 
     renderMemoryFacts(memoryData.facts || []);
+    renderPermissionsManager(permData);
+  }
+
+  function formatDateShort(iso) {
+    if (!iso) return "Persistent";
+    const dt = new Date(iso);
+    if (Number.isNaN(dt.getTime())) return iso;
+    return dt.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  }
+
+  function renderPermissionsManager(permData) {
+    const perms = permData?.permissions || [];
+    const policies = permData?.high_risk_policies || [];
+
+    el.permissionsTableBody.innerHTML = "";
+    if (perms.length === 0) {
+      el.permissionsTableBody.innerHTML =
+        '<tr><td colspan="6" class="empty-cell">No remembered permissions are currently active.</td></tr>';
+    } else {
+      for (const p of perms) {
+        const tr = document.createElement("tr");
+        const risk = String(p.risk_level || "low").toLowerCase();
+        tr.innerHTML =
+          `<td><strong>${escapeHtml(p.scope_label)}</strong><div class="topbar-meta mono">${escapeHtml(p.scope_key)}</div></td>` +
+          `<td class="mono">${escapeHtml(p.tool_name)}</td>` +
+          `<td><span class="risk-tag ${escapeHtml(risk)}">${escapeHtml(risk)}</span></td>` +
+          `<td class="mono">${escapeHtml(formatDateShort(p.created_at))}</td>` +
+          `<td class="mono">${escapeHtml(formatDateShort(p.expires_at))}</td>` +
+          `<td class="num"></td>`;
+
+        const revokeBtn = document.createElement("button");
+        revokeBtn.type = "button";
+        revokeBtn.className = "btn-ghost-sm";
+        revokeBtn.textContent = "Revoke";
+        revokeBtn.onclick = async () => {
+          await apiJson(`/api/permissions/${p.id}`, { method: "DELETE" });
+          showSettingsNotice(`Revoked permission: ${p.scope_label}`);
+          await loadSettingsView();
+        };
+        tr.lastElementChild.appendChild(revokeBtn);
+        el.permissionsTableBody.appendChild(tr);
+      }
+    }
+
+    el.highRiskPoliciesList.innerHTML = policies
+      .map(
+        (pol) =>
+          `<div class="policy-item">` +
+          `<div class="policy-item-top"><span>${escapeHtml(pol.action)}</span>` +
+          `<span class="risk-tag ${escapeHtml(pol.category)}">${escapeHtml(pol.category)}</span></div>` +
+          `<div class="policy-item-desc">${escapeHtml(pol.policy)}</div>` +
+          `</div>`
+      )
+      .join("");
   }
 
   function populateDeviceSelect(selectEl, devices, selectedIdx) {
@@ -1368,6 +1486,19 @@
       await apiJson("/api/models/refresh", { method: "POST" });
       await loadSettingsView();
       showSettingsNotice("Refreshed locally installed Ollama models.");
+    };
+    el.btnClearPermissions.onclick = async () => {
+      const res = await openModal({
+        title: "Clear all remembered permissions?",
+        body: "Jarvis will ask for your confirmation again the next time you launch apps, control media, or run guarded actions.",
+        confirmLabel: "Clear all",
+        danger: true,
+      });
+      if (res.confirmed) {
+        const out = await apiJson("/api/permissions", { method: "DELETE" });
+        showSettingsNotice(`Cleared ${out.cleared || 0} remembered permission(s).`);
+        await loadSettingsView();
+      }
     };
   }
 

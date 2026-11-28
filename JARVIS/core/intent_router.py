@@ -1,4 +1,4 @@
-"""Intent router classifying slash commands, verified system intents, and LLM chat."""
+"""Deterministic intent router for slash commands, desktop/Spotify automation, and LLM chat."""
 
 from __future__ import annotations
 
@@ -7,10 +7,13 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+from agents.desktop.desktop_tools import APPROVED_WINDOWS_APPS
+
 
 class IntentType(str, Enum):
     COMMAND = "command"
     TOOL_REQUEST = "tool_request"
+    CLARIFICATION = "clarification"
     CHAT = "chat"
     EMPTY = "empty"
 
@@ -24,6 +27,8 @@ class RoutedIntent:
     tool_name: str | None = None
     tool_args: dict[str, Any] = field(default_factory=dict)
     summarize_with_llm: bool = False
+    clarification_kind: str | None = None
+    clarification_prompt: str = ""
 
 
 _TIME_PATTERNS = (
@@ -51,9 +56,86 @@ _CLOSE_REFERENCED_APP_RE = re.compile(
     re.I,
 )
 
+# Deterministic music / Spotify / media / volume routing
+_PLAY_GENERIC_MUSIC_RE = re.compile(
+    r"^\s*(?:please\s+)?play\s+(?:some\s+)?music(?:\s+please)?\s*[.!?]?\s*$",
+    re.I,
+)
+_PLAY_SPOTIFY_GENERIC_RE = re.compile(
+    r"^\s*(?:please\s+)?play(?:\s+some)?\s+music\s+(?:on|in|with)\s+spotify\s*[.!?]?\s*$",
+    re.I,
+)
+_PLAY_FAVOURITE_PLAYLIST_RE = re.compile(
+    r"^\s*(?:please\s+)?play\s+(?:my\s+)?favou?rite\s+playlist(?:\s+(?:on|in)\s+spotify)?\s*[.!?]?\s*$",
+    re.I,
+)
+_PLAY_PREVIOUS_PLAYLIST_RE = re.compile(
+    r"^\s*(?:please\s+)?play\s+(?:the\s+)?(?:previous|last)\s+playlist\s*[.!?]?\s*$",
+    re.I,
+)
+_PLAY_LIKED_SONGS_RE = re.compile(
+    r"^\s*(?:please\s+)?play\s+(?:my\s+)?liked\s+songs?(?:\s+(?:on|in)\s+spotify)?\s*[.!?]?\s*$",
+    re.I,
+)
+_PLAY_PLAYLIST_NAMED_RE = re.compile(
+    r"^\s*(?:please\s+)?play\s+(?:the\s+|my\s+)?playlist\s+(.+?)(?:\s+(?:on|in)\s+spotify)?\s*[.!?]?\s*$",
+    re.I,
+)
+_PLAY_ARTIST_RE = re.compile(
+    r"^\s*(?:please\s+)?play\s+(?:(?:songs?|music|tracks?)\s+by|artist)\s+(.+?)(?:\s+(?:on|in)\s+spotify)?\s*[.!?]?\s*$",
+    re.I,
+)
+_PLAY_SPECIFIC_SONG_RE = re.compile(
+    r"^\s*(?:please\s+)?play\s+(?:the\s+song\s+|song\s+|track\s+)?(.+?)(?:\s+(?:on|in)\s+spotify)?\s*[.!?]?\s*$",
+    re.I,
+)
+_PAUSE_MUSIC_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:pause(?:\s+(?:the\s+)?(?:music|song|track|spotify|playback))?|stop\s+(?:playing|the\s+music|music|spotify))\s*[.!?]?\s*$",
+    re.I,
+)
+_RESUME_MUSIC_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:resume(?:\s+(?:the\s+)?(?:music|song|track|spotify|playback))?|unpause(?:\s+music)?|continue\s+playing)\s*[.!?]?\s*$",
+    re.I,
+)
+_NEXT_TRACK_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:skip(?:\s+(?:this|the|current))?\s+(?:song|track)|next\s+(?:song|track)|skip)\s*[.!?]?\s*$",
+    re.I,
+)
+_PREV_TRACK_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:previous|prev|last|go\s+back\s+to\s+the\s+previous)\s+(?:song|track)\s*[.!?]?\s*$",
+    re.I,
+)
+_VOL_UP_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:increase|raise|turn\s+up|boost)\s+(?:the\s+)?volume(?:\s+up)?\s*[.!?]?\s*$|^\s*volume\s+up\s*[.!?]?\s*$",
+    re.I,
+)
+_VOL_DOWN_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:decrease|lower|turn\s+down|reduce)\s+(?:the\s+)?volume(?:\s+down)?\s*[.!?]?\s*$|^\s*volume\s+down\s*[.!?]?\s*$",
+    re.I,
+)
+_MUTE_RE = re.compile(
+    r"^\s*(?:please\s+)?mute(?:\s+(?:the\s+)?(?:volume|audio|sound|music))?\s*[.!?]?\s*$",
+    re.I,
+)
+
+# Deterministic approved application launching & follow-up "use the same application"
+_OPEN_APP_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:open|launch|start)\s+([a-z0-9][a-z0-9\s._-]{1,30}?)\s*[.!?]?\s*$",
+    re.I,
+)
+_USE_SAME_APP_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:use|open|launch)\s+the\s+same\s+(?:app|application|program|source)\s*[.!?]?\s*$",
+    re.I,
+)
+
+_NON_MUSIC_PLAY_GUARD = re.compile(
+    r"\b(?:game|chess|video|movie|role|pretend|with\s+me|a\s+joke)\b",
+    re.I,
+)
+
 
 class IntentRouter:
-    """Routes user text to slash commands, high-confidence local tools, or LLM conversation."""
+    """Routes user text to slash commands, deterministic desktop/Spotify tools, clarifications, or LLM chat."""
 
     def route(
         self,
@@ -64,6 +146,8 @@ class IntentRouter:
         if not text:
             return RoutedIntent(intent_type=IntentType.EMPTY, raw_text="")
 
+        entities = discussed_entities or {}
+
         if text.startswith("/"):
             parts = text.split()
             return RoutedIntent(
@@ -73,6 +157,7 @@ class IntentRouter:
                 command_args=parts[1:],
             )
 
+        # ---- System & Resource Queries ----
         if any(p.search(text) for p in _TIME_PATTERNS):
             return RoutedIntent(
                 intent_type=IntentType.TOOL_REQUEST,
@@ -87,7 +172,6 @@ class IntentRouter:
                 raw_text=text,
                 tool_name="get_top_memory_processes",
                 tool_args={"limit": 6},
-                summarize_with_llm=False,
             )
 
         if any(p.search(text) for p in _TOP_CPU_PROC_PATTERNS):
@@ -96,7 +180,6 @@ class IntentRouter:
                 raw_text=text,
                 tool_name="get_top_processes",
                 tool_args={"sort_by": "cpu", "limit": 6},
-                summarize_with_llm=False,
             )
 
         if any(p.search(text) for p in _RAM_PATTERNS):
@@ -123,8 +206,8 @@ class IntentRouter:
                 tool_args={},
             )
 
-        if _CLOSE_REFERENCED_APP_RE.match(text) and discussed_entities:
-            top_proc = discussed_entities.get("top_process")
+        if _CLOSE_REFERENCED_APP_RE.match(text) and entities:
+            top_proc = entities.get("top_process")
             if isinstance(top_proc, dict) and top_proc.get("pid"):
                 return RoutedIntent(
                     intent_type=IntentType.TOOL_REQUEST,
@@ -135,6 +218,176 @@ class IntentRouter:
                         "process_name": str(top_proc.get("name") or ""),
                         "force": False,
                     },
+                )
+
+        # ---- Volume & Playback Transport ----
+        if _VOL_UP_RE.match(text):
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="spotify_control",
+                tool_args={"action": "volume_up", "steps": 2},
+            )
+
+        if _VOL_DOWN_RE.match(text):
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="spotify_control",
+                tool_args={"action": "volume_down", "steps": 2},
+            )
+
+        if _MUTE_RE.match(text):
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="spotify_control",
+                tool_args={"action": "mute"},
+            )
+
+        if _PAUSE_MUSIC_RE.match(text):
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="spotify_control",
+                tool_args={"action": "pause"},
+            )
+
+        if _RESUME_MUSIC_RE.match(text):
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="spotify_control",
+                tool_args={"action": "resume"},
+            )
+
+        if _NEXT_TRACK_RE.match(text):
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="spotify_control",
+                tool_args={"action": "next"},
+            )
+
+        if _PREV_TRACK_RE.match(text):
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="spotify_control",
+                tool_args={"action": "previous"},
+            )
+
+        # ---- Spotify / Music Requests ----
+        if _PLAY_GENERIC_MUSIC_RE.match(text):
+            # If user already picked Spotify in this conversation, don't ask again
+            if str(entities.get("music_source") or "").lower() == "spotify":
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="spotify_control",
+                    tool_args={"action": "play"},
+                )
+            return RoutedIntent(
+                intent_type=IntentType.CLARIFICATION,
+                raw_text=text,
+                clarification_kind="music_source",
+                clarification_prompt="Which music source would you like to use (for example, Spotify)?",
+            )
+
+        if _PLAY_SPOTIFY_GENERIC_RE.match(text):
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="spotify_control",
+                tool_args={"action": "play"},
+            )
+
+        if _PLAY_FAVOURITE_PLAYLIST_RE.match(text):
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="spotify_control",
+                tool_args={"action": "play_favourite"},
+            )
+
+        if _PLAY_PREVIOUS_PLAYLIST_RE.match(text):
+            prev_pl = str(entities.get("last_playlist") or "").strip()
+            if prev_pl:
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="spotify_control",
+                    tool_args={"action": "play_playlist", "query": prev_pl},
+                )
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="spotify_control",
+                tool_args={"action": "play_favourite"},
+            )
+
+        if _PLAY_LIKED_SONGS_RE.match(text):
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="spotify_control",
+                tool_args={"action": "play_liked"},
+            )
+
+        m_pl = _PLAY_PLAYLIST_NAMED_RE.match(text)
+        if m_pl:
+            playlist_q = m_pl.group(1).strip()
+            if playlist_q:
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="spotify_control",
+                    tool_args={"action": "play_playlist", "query": playlist_q},
+                )
+
+        m_art = _PLAY_ARTIST_RE.match(text)
+        if m_art:
+            artist_q = m_art.group(1).strip()
+            if artist_q:
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="spotify_control",
+                    tool_args={"action": "play_artist", "query": artist_q},
+                )
+
+        m_song = _PLAY_SPECIFIC_SONG_RE.match(text)
+        if m_song and not _NON_MUSIC_PLAY_GUARD.search(text):
+            target = m_song.group(1).strip()
+            # Guard against general chat sentences starting with "play"
+            if target and len(target.split()) <= 10:
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="spotify_control",
+                    tool_args={"action": "play_song", "query": target},
+                )
+
+        # ---- Approved Application Launches & Follow-up ("Use the same application") ----
+        if _USE_SAME_APP_RE.match(text):
+            last_app = str(entities.get("last_application") or entities.get("music_source") or "").strip().lower()
+            if last_app in APPROVED_WINDOWS_APPS:
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="open_application",
+                    tool_args={"app_name": last_app},
+                )
+
+        m_app = _OPEN_APP_RE.match(text)
+        if m_app:
+            candidate_app = m_app.group(1).strip().lower()
+            if candidate_app in APPROVED_WINDOWS_APPS:
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="open_application",
+                    tool_args={"app_name": candidate_app},
                 )
 
         return RoutedIntent(intent_type=IntentType.CHAT, raw_text=text)

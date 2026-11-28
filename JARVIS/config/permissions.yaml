@@ -1,5 +1,5 @@
-# JARVIS — Security & Tool Permission Policy
-# Default-deny for arbitrary shell execution and system-modifying actions.
+# JARVIS — Security & Three-Level Tool Permission Policy
+# Default-deny for arbitrary shell execution and destructive system-modifying actions.
 
 security:
   allow_arbitrary_shell: false
@@ -10,7 +10,7 @@ security:
 
 # Permission tiers:
 #   read_only             -> Allowed automatically after input validation
-#   requires_confirmation -> Blocked unless explicit user approval is granted
+#   requires_confirmation -> Evaluated via Three-Level Risk & Scoped Permission Store
 #   forbidden             -> Always rejected
 tool_policies:
   # Read-only system, diagnostic, file inspection, and optional search tools
@@ -30,15 +30,17 @@ tool_policies:
   read_text_file: "read_only"
   web_search: "read_only"
 
-  # Guarded actions — ALWAYS require explicit user confirmation
-  stop_process: "requires_confirmation"
+  # Guarded actions — evaluated by risk level & scoped persistent consent
   open_application: "requires_confirmation"
-  open_folder: "requires_confirmation"
-  open_file: "requires_confirmation"
   open_website: "requires_confirmation"
   media_control: "requires_confirmation"
+  spotify_control: "requires_confirmation"
+  open_folder: "requires_confirmation"
+  open_file: "requires_confirmation"
   create_text_file: "requires_confirmation"
   rename_file: "requires_confirmation"
+  move_file: "requires_confirmation"
+  stop_process: "requires_confirmation"
   delete_file: "requires_confirmation"
   desktop_launch_app: "requires_confirmation"
   browser_open_url: "requires_confirmation"
@@ -48,3 +50,28 @@ tool_policies:
   shell_execute: "forbidden"
   process_kill: "forbidden"
   windows_registry_edit: "forbidden"
+
+# Three-Level Risk Classification:
+#   low    -> Ask on first use per narrow scope; remember approval persistently until revoked
+#   medium -> Require confirmation; narrowly scoped temporary consent only where explicitly allowed
+#   high   -> ALWAYS require explicit immediate confirmation; NEVER remember blanket approval
+risk_levels:
+  # LEVEL 1 — LOW RISK
+  open_application: "low"
+  desktop_launch_app: "low"
+  open_website: "low"
+  browser_open_url: "low"
+  media_control: "low"
+  spotify_control: "low"
+
+  # LEVEL 2 — MEDIUM RISK
+  open_folder: "medium"
+  open_file: "medium"
+  create_text_file: "medium"
+  rename_file: "medium"
+  move_file: "medium"
+  file_write: "medium"
+  stop_process: "medium"
+
+  # LEVEL 3 — HIGH RISK (never rememberable)
+  delete_file: "high"

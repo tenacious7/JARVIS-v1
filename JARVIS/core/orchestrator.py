@@ -21,12 +21,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
 
+from agents.desktop.spotify_controller import SpotifyController
 from ai.llm_client import BaseLLMProvider, LLMClient, LLMProviderError
 from ai.model_manager import ModelManager
 from ai.ollama_provider import OllamaProvider
 from ai.prompts import build_system_prompt
 from core.action_registry import ActionRegistry
 from core.config_loader import ConfigLoader, JarvisConfig
+from core.confirmation_manager import ConfirmationManager, PendingAction
 from core.event_manager import EventManager
 from core.intent_router import IntentRouter, IntentType
 from core.model_detector import ModelDetectionResult
@@ -39,13 +41,17 @@ from memory.conversation_memory import ConversationMemory, SessionInfo
 from memory.database import LocalDatabase
 from memory.retrieval import MemoryRetriever
 from security.action_validator import ActionValidator
-from security.permission_manager import PermissionManager
+from security.permission_manager import PermissionManager, RiskLevel
+from security.permission_store import PermissionStore
 from utils.diagnostics import StartupTimer, collect_system_diagnostics
 from utils.logger import setup_logger
 from voice.voice_manager import VoiceManager
 
 _TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*(\{[\s\S]*?\})\s*</tool_call>", re.I)
 _MAX_TOOL_LOOP_STEPS = 4
+
+# Backwards-compatible alias for PendingAction
+PendingConfirmation = PendingAction
 
 
 @dataclass(frozen=True)
@@ -61,16 +67,6 @@ class StartupReport:
 
 
 @dataclass(frozen=True)
-class PendingConfirmation:
-    id: str
-    session_id: str
-    tool_name: str
-    arguments: dict[str, Any]
-    summary: str
-    warning: str = ""
-
-
-@dataclass(frozen=True)
 class TurnResult:
     response_text: str
     should_exit: bool = False
@@ -78,7 +74,7 @@ class TurnResult:
     model_name: str | None = None
     latency_ms: float = 0.0
     stopped: bool = False
-    pending_confirmation: PendingConfirmation | None = None
+    pending_confirmation: PendingAction | None = None
     tool_events: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -89,6 +85,8 @@ class JarvisOrchestrator:
         self,
         project_root: Path | str,
         llm_provider: BaseLLMProvider | None = None,
+        spotify_controller: SpotifyController | None = None,
+        confirmation_ttl_seconds: float = 300.0,
     ) -> None:
         self.project_root = Path(project_root).resolve()
         self.timer = StartupTimer()
@@ -116,7 +114,7 @@ class JarvisOrchestrator:
         self.settings_store = UserSettingsStore(settings_path)
         self.user_settings: dict[str, Any] = self.settings_store.load()
 
-        # 3. Core event, task, and cancellation primitives
+        # 3. Core event, task, confirmation state machine, and clarification tracking
         self.events = EventManager(logger=self.logger)
         resources_cfg = self.config.settings.get("resources", {})
         self.task_manager = TaskManager(
@@ -125,24 +123,10 @@ class JarvisOrchestrator:
         self.intent_router = IntentRouter()
         self.actions = ActionRegistry()
         self._cancel_event = threading.Event()
-        self._pending_confirmations: dict[str, PendingConfirmation] = {}
+        self.confirmations = ConfirmationManager(default_ttl_seconds=confirmation_ttl_seconds)
+        self._pending_clarifications: dict[str, dict[str, Any]] = {}
 
-        # 4. Security & MCP tool foundation
-        self.permissions = PermissionManager(self.config.permissions)
-        self.validator = ActionValidator(max_arg_length=self.permissions.max_argument_length)
-        workspace_dir = self.config_loader.resolve_path("data/workspace")
-        self.mcp = MCPManager(
-            permission_manager=self.permissions,
-            action_validator=self.validator,
-            project_root=self.project_root,
-            approved_directories=[workspace_dir],
-            internet_search_enabled=bool(
-                self.user_settings.get("tools", {}).get("internet_search_enabled", True)
-            ),
-            logger=self.logger,
-        )
-
-        # 5. Local SQLite conversational memory, FTS5 retrieval, & ContextBuilder
+        # 4. Shared Local SQLite database (Conversational Memory + Persistent Permission Store)
         db_path = self.config_loader.resolve_path(
             str(storage_cfg.get("database_path", "data/jarvis.db"))
         )
@@ -161,6 +145,27 @@ class JarvisOrchestrator:
             allow_cross_session_recall=bool(user_mem_cfg.get("allow_cross_session_recall", True)),
         )
         self.current_session: SessionInfo | None = None
+
+        # 5. Persistent Permission Store, Three-Level Permission Manager, & MCP Tool Layer
+        self.permission_store = PermissionStore(self.database)
+        self.permissions = PermissionManager(
+            self.config.permissions,
+            permission_store=self.permission_store,
+        )
+        self.validator = ActionValidator(max_arg_length=self.permissions.max_argument_length)
+        workspace_dir = self.config_loader.resolve_path("data/workspace")
+        self.mcp = MCPManager(
+            permission_manager=self.permissions,
+            action_validator=self.validator,
+            project_root=self.project_root,
+            approved_directories=[workspace_dir],
+            internet_search_enabled=bool(
+                self.user_settings.get("tools", {}).get("internet_search_enabled", True)
+            ),
+            spotify_controller=spotify_controller,
+            favourite_playlist_provider=self._get_saved_favourite_playlist,
+            logger=self.logger,
+        )
 
         # 6. Local LLM provider & ModelManager
         provider = llm_provider or self._build_default_provider()
@@ -390,47 +395,182 @@ class JarvisOrchestrator:
         self.voice.stop_speaking()
         return True
 
+    def _get_saved_favourite_playlist(self) -> str:
+        for key in ("favourite_playlist", "favorite_playlist"):
+            fact = self.memory.get_fact(key)
+            if fact and fact.fact_value.strip():
+                return fact.fact_value.strip()
+        return ""
+
+    def list_granted_permissions_snapshot(self) -> dict[str, Any]:
+        """Return active remembered permissions, high-risk policies, and recent audit entries."""
+        granted = self.permission_store.list_permissions(include_revoked=False)
+        audit = self.permission_store.list_audit_log(limit=30)
+        return {
+            "permissions": [
+                {
+                    "id": p.id,
+                    "tool_name": p.tool_name,
+                    "scope_key": p.scope_key,
+                    "scope_label": p.scope_label,
+                    "risk_level": p.risk_level,
+                    "created_at": p.created_at,
+                    "expires_at": p.expires_at,
+                    "last_used_at": p.last_used_at,
+                }
+                for p in granted
+            ],
+            "high_risk_policies": self.permissions.get_high_risk_policies(),
+            "audit_log": [
+                {
+                    "id": a.id,
+                    "timestamp": a.timestamp,
+                    "action_type": a.action_type,
+                    "tool_name": a.tool_name,
+                    "scope_key": a.scope_key,
+                    "risk_level": a.risk_level,
+                    "pending_action_id": a.pending_action_id,
+                    "detail": a.detail,
+                }
+                for a in audit
+            ],
+        }
+
     def create_pending_confirmation(
         self,
         session_id: str,
         tool_name: str,
         arguments: dict[str, Any],
         warning: str = "",
-    ) -> PendingConfirmation:
-        cid = uuid.uuid4().hex[:10]
+        originating_request: str = "",
+        ttl_seconds: float | None = None,
+    ) -> PendingAction:
+        risk = self.permissions.get_risk_level(tool_name, arguments)
+        scope_key, scope_label = self.permissions.compute_scope(tool_name, arguments)
         summary = self._describe_guarded_action(tool_name, arguments)
-        pending = PendingConfirmation(
-            id=cid,
+
+        effective_warning = warning
+        if not effective_warning and risk == RiskLevel.HIGH:
+            effective_warning = (
+                "HIGH RISK: This action is destructive or irreversible and always requires "
+                "explicit confirmation immediately before execution."
+            )
+        elif not effective_warning and risk == RiskLevel.MEDIUM:
+            effective_warning = (
+                "MEDIUM RISK: This action modifies local files or running applications."
+            )
+
+        return self.confirmations.create_pending(
             session_id=session_id,
             tool_name=tool_name,
-            arguments=dict(arguments),
+            arguments=arguments,
+            originating_request=originating_request,
+            scope_key=scope_key,
+            scope_label=scope_label,
+            risk_level=risk.value,
             summary=summary,
-            warning=warning,
+            warning=effective_warning,
+            can_remember=(risk in (RiskLevel.LOW, RiskLevel.MEDIUM)),
+            ttl_seconds=ttl_seconds,
         )
-        self._pending_confirmations[cid] = pending
-        return pending
 
-    def resolve_confirmation(self, confirmation_id: str, approved: bool) -> TurnResult:
-        """Execute or cancel a previously requested guarded tool action."""
-        pending = self._pending_confirmations.pop(confirmation_id, None)
-        if pending is None:
-            return TurnResult(response_text="That confirmation request is no longer active or has already been processed.")
-
-        session = self.ensure_session(pending.session_id)
-
+    def resolve_confirmation(
+        self,
+        confirmation_id: str,
+        approved: bool,
+        remember: bool | None = None,
+    ) -> TurnResult:
+        """Atomically execute (exactly once) or cancel a pending action by unique ID."""
         if not approved:
-            msg = f"Cancelled: `{pending.tool_name}` was not executed."
+            pending, err = self.confirmations.cancel(confirmation_id)
+            if err is not None:
+                return TurnResult(response_text=err)
+            assert pending is not None
+            session = self.ensure_session(pending.session_id)
+            self.permission_store.record_audit(
+                action_type="cancelled",
+                tool_name=pending.tool_name,
+                scope_key=pending.scope_key,
+                risk_level=pending.risk_level,
+                pending_action_id=pending.id,
+                detail=f"User cancelled pending action: {pending.scope_label}",
+            )
+            msg = f"Cancelled: `{pending.tool_name}` ({pending.scope_label}) was not executed."
             self.memory.add_message(session.id, "assistant", msg, model_name="security")
             return TurnResult(response_text=msg)
+
+        pending, err = self.confirmations.claim_for_execution(confirmation_id)
+        if err is not None:
+            if pending is not None:
+                self.permission_store.record_audit(
+                    action_type="denied",
+                    tool_name=pending.tool_name,
+                    scope_key=pending.scope_key,
+                    risk_level=pending.risk_level,
+                    pending_action_id=pending.id,
+                    detail=err,
+                )
+            return TurnResult(response_text=err)
+
+        assert pending is not None
+        session = self.ensure_session(pending.session_id)
 
         result = self.mcp.execute_tool(
             tool_name=pending.tool_name,
             arguments=pending.arguments,
             user_confirmed=True,
         )
+        self.confirmations.mark_executed(
+            pending.id,
+            note="success" if result.success else f"failed: {result.error}",
+        )
         self._record_tool_in_task_context(session.id, pending.tool_name, pending.arguments, result)
 
-        # Two-stage safety: if graceful process termination did not close it, ask a SECOND time before force kill
+        # Persist narrowly scoped approval for Low Risk (default) or explicitly requested Medium Risk.
+        # NEVER persists High Risk approvals.
+        should_remember = (
+            (pending.risk_level == RiskLevel.LOW.value) if remember is None else bool(remember)
+        )
+        remembered_note = ""
+        if result.success and should_remember and pending.risk_level in (
+            RiskLevel.LOW.value,
+            RiskLevel.MEDIUM.value,
+        ):
+            saved_perm = self.permissions.remember_approval(
+                tool_name=pending.tool_name,
+                arguments=pending.arguments,
+                pending_action_id=pending.id,
+            )
+            if saved_perm is not None:
+                remembered_note = (
+                    f"\n*(Remembered permission for `{saved_perm.scope_label}` — "
+                    "you can revoke it anytime in Settings → Permissions.)*"
+                )
+
+        self.permission_store.record_audit(
+            action_type="executed" if result.success else "failed",
+            tool_name=pending.tool_name,
+            scope_key=pending.scope_key,
+            risk_level=pending.risk_level,
+            pending_action_id=pending.id,
+            detail=f"Executed confirmed action '{pending.scope_label}' (success={result.success}).",
+        )
+
+        # Handle clarification returned by Spotify favourite playlist when no favourite is saved yet
+        if (
+            pending.tool_name == "spotify_control"
+            and result.success
+            and result.output.get("needs_clarification")
+        ):
+            self._pending_clarifications[session.id] = {
+                "kind": str(result.output.get("clarification_kind") or "favourite_playlist"),
+                "originating_request": pending.originating_request,
+            }
+            msg = str(result.output.get("detail") or "Which playlist would you like to use?")
+            self.memory.add_message(session.id, "assistant", msg, model_name="mcp-tool")
+            return TurnResult(response_text=msg, used_tool=pending.tool_name, latency_ms=result.duration_ms)
+
+        # Two-stage safety: if graceful process termination did not close it, ask a SECOND time before force kill (HIGH RISK)
         if (
             pending.tool_name == "stop_process"
             and result.success
@@ -442,7 +582,11 @@ class JarvisOrchestrator:
                 session_id=session.id,
                 tool_name="stop_process",
                 arguments=force_args,
-                warning="Graceful termination did not close the process. Force termination may cause unsaved work to be lost.",
+                originating_request=pending.originating_request,
+                warning=(
+                    "HIGH RISK: Graceful termination did not close the process. "
+                    "Force termination may cause unsaved work to be lost and cannot be remembered."
+                ),
             )
             msg = (
                 f"Graceful close did not terminate `{pending.arguments.get('process_name') or 'PID ' + str(pending.arguments.get('pid'))}`.\n"
@@ -457,24 +601,152 @@ class JarvisOrchestrator:
             )
 
         if result.success:
-            formatted = self._format_tool_output(pending.tool_name, result.output)
+            formatted = self._format_tool_output(pending.tool_name, result.output) + remembered_note
         else:
-            formatted = f"Action `{pending.tool_name}` was blocked or failed: {result.error}"
+            formatted = f"Action `{pending.tool_name}` failed or was blocked: {result.error}"
 
         self.memory.add_message(session.id, "assistant", formatted, model_name="mcp-tool")
         return TurnResult(
             response_text=formatted,
             used_tool=pending.tool_name,
             latency_ms=result.duration_ms,
+            tool_events=[
+                {
+                    "tool": pending.tool_name,
+                    "arguments": pending.arguments,
+                    "success": result.success,
+                    "duration_ms": result.duration_ms,
+                }
+            ],
         )
+
+    def _try_resolve_pending_confirmation_text(
+        self,
+        session_id: str,
+        user_text: str,
+        store_user_message: bool = True,
+    ) -> TurnResult | None:
+        """Intercept natural confirmation/cancellation replies directly without invoking the LLM."""
+        pending = self.confirmations.get_active_for_session(session_id)
+        if pending is None:
+            return None
+
+        reply_kind = self.confirmations.classify_reply(user_text)
+        if reply_kind is None:
+            return None
+
+        if store_user_message:
+            self.memory.add_message(session_id, "user", user_text.strip())
+
+        if reply_kind == "approve":
+            # Default: remember Level 1 Low Risk approvals; Level 2 Medium & Level 3 High default to single-use
+            remember_default = pending.risk_level == RiskLevel.LOW.value
+            return self.resolve_confirmation(
+                pending.id,
+                approved=True,
+                remember=remember_default,
+            )
+
+        return self.resolve_confirmation(pending.id, approved=False)
+
+    def _try_resolve_clarification_text(
+        self,
+        session_id: str,
+        user_text: str,
+        store_user_message: bool = True,
+    ) -> TurnResult | None:
+        """Resolve an active single-turn clarification (e.g., music source or favourite playlist)."""
+        pending_clar = self._pending_clarifications.get(session_id)
+        if not pending_clar:
+            return None
+
+        cleaned = user_text.strip()
+        if not cleaned or cleaned.startswith("/"):
+            return None
+
+        if self.confirmations.classify_reply(cleaned) == "cancel":
+            self._pending_clarifications.pop(session_id, None)
+            if store_user_message:
+                self.memory.add_message(session_id, "user", cleaned)
+            msg = "Okay, cancelled that request."
+            self.memory.add_message(session_id, "assistant", msg, model_name="orchestrator")
+            return TurnResult(response_text=msg)
+
+        kind = pending_clar.get("kind")
+
+        if kind == "music_source":
+            lower = cleaned.lower()
+            if "spotify" in lower:
+                self._pending_clarifications.pop(session_id, None)
+                self.memory.update_task_context(
+                    session_id=session_id,
+                    discussed_entities={"music_source": "spotify", "last_application": "spotify"},
+                )
+                return self._run_direct_tool_turn(
+                    session_id=session_id,
+                    user_text=cleaned,
+                    tool_name="spotify_control",
+                    tool_args={"action": "play"},
+                    store_user_message=store_user_message,
+                )
+            # Clear stale clarification if the user switched topics
+            if len(cleaned.split()) > 5:
+                self._pending_clarifications.pop(session_id, None)
+                return None
+            self._pending_clarifications.pop(session_id, None)
+            if store_user_message:
+                self.memory.add_message(session_id, "user", cleaned)
+            msg = (
+                f"Currently Jarvis has dedicated local playback integration for Spotify. "
+                f"To use '{cleaned}', tell me if you want to open an approved app or website instead."
+            )
+            self.memory.add_message(session_id, "assistant", msg, model_name="orchestrator")
+            return TurnResult(response_text=msg)
+
+        if kind == "favourite_playlist":
+            # If user asked an unrelated question, don't overwrite favourite playlist
+            if cleaned.endswith("?") and "spotify.com" not in cleaned.lower():
+                self._pending_clarifications.pop(session_id, None)
+                return None
+            self._pending_clarifications.pop(session_id, None)
+            self.memory.set_fact(
+                fact_key="favourite_playlist",
+                fact_value=cleaned,
+                category="music",
+                source_session_id=session_id,
+            )
+            self.memory.update_task_context(
+                session_id=session_id,
+                discussed_entities={"last_playlist": cleaned, "music_source": "spotify"},
+            )
+            return self._run_direct_tool_turn(
+                session_id=session_id,
+                user_text=cleaned,
+                tool_name="spotify_control",
+                tool_args={"action": "play_favourite", "query": cleaned},
+                store_user_message=store_user_message,
+            )
+
+        return None
 
     # ------------------------------------------------------------------
     # Unified Chat Execution (Sync & Streaming)
     # ------------------------------------------------------------------
 
     def handle_input(self, user_text: str, session_id: str | None = None) -> TurnResult:
-        """Process a single user text turn through routing, tools, memory, or local LLM."""
+        """Process a single user text turn through confirmation resolution, routing, tools, memory, or LLM."""
         session = self.ensure_session(session_id)
+
+        # Step 0: Resolve active pending confirmation directly (NEVER loop "yes" back through LLM)
+        conf_res = self._try_resolve_pending_confirmation_text(session.id, user_text, store_user_message=True)
+        if conf_res is not None:
+            return conf_res
+
+        # Step 0b: Resolve active conversational clarification (e.g., music source or favourite playlist)
+        clar_res = self._try_resolve_clarification_text(session.id, user_text, store_user_message=True)
+        if clar_res is not None:
+            return clar_res
+
         task_ctx = self.memory.get_task_context(session.id)
         intent = self.intent_router.route(user_text, discussed_entities=task_ctx.discussed_entities)
 
@@ -485,6 +757,15 @@ class JarvisOrchestrator:
 
         if intent.intent_type == IntentType.COMMAND:
             return self._handle_command(intent.command or "", intent.command_args)
+
+        if intent.intent_type == IntentType.CLARIFICATION and intent.clarification_kind:
+            self.memory.add_message(session.id, "user", intent.raw_text)
+            self._pending_clarifications[session.id] = {
+                "kind": intent.clarification_kind,
+                "originating_request": intent.raw_text,
+            }
+            self.memory.add_message(session.id, "assistant", intent.clarification_prompt, model_name="orchestrator")
+            return TurnResult(response_text=intent.clarification_prompt)
 
         if intent.intent_type == IntentType.TOOL_REQUEST and intent.tool_name:
             return self._run_direct_tool_turn(session.id, intent.raw_text, intent.tool_name, intent.tool_args)
@@ -549,6 +830,33 @@ class JarvisOrchestrator:
     ) -> Iterator[dict[str, Any]]:
         """Yield structured SSE events ('meta', 'tool', 'confirmation', 'token', 'done', 'error')."""
         session = self.ensure_session(session_id)
+
+        if not user_text.strip():
+            yield {"type": "done", "content": "", "session_id": session.id}
+            return
+
+        yield {"type": "meta", "session_id": session.id}
+
+        # Step 0: Resolve active pending confirmation directly (prevents repeated confirmation loops!)
+        conf_res = self._try_resolve_pending_confirmation_text(
+            session.id,
+            user_text,
+            store_user_message=store_user_message,
+        )
+        if conf_res is not None:
+            yield from self._yield_turn_result_events(session.id, conf_res)
+            return
+
+        # Step 0b: Resolve active multi-turn clarification (music source / favourite playlist)
+        clar_res = self._try_resolve_clarification_text(
+            session.id,
+            user_text,
+            store_user_message=store_user_message,
+        )
+        if clar_res is not None:
+            yield from self._yield_turn_result_events(session.id, clar_res)
+            return
+
         task_ctx = self.memory.get_task_context(session.id)
         intent = self.intent_router.route(user_text, discussed_entities=task_ctx.discussed_entities)
 
@@ -556,12 +864,22 @@ class JarvisOrchestrator:
             yield {"type": "done", "content": "", "session_id": session.id}
             return
 
-        yield {"type": "meta", "session_id": session.id}
-
         if intent.intent_type == IntentType.COMMAND:
             res = self._handle_command(intent.command or "", intent.command_args)
             yield {"type": "token", "delta": res.response_text}
             yield {"type": "done", "content": res.response_text, "session_id": session.id}
+            return
+
+        if intent.intent_type == IntentType.CLARIFICATION and intent.clarification_kind:
+            if store_user_message:
+                self.memory.add_message(session.id, "user", intent.raw_text)
+            self._pending_clarifications[session.id] = {
+                "kind": intent.clarification_kind,
+                "originating_request": intent.raw_text,
+            }
+            self.memory.add_message(session.id, "assistant", intent.clarification_prompt, model_name="orchestrator")
+            yield {"type": "token", "delta": intent.clarification_prompt}
+            yield {"type": "done", "content": intent.clarification_prompt, "session_id": session.id}
             return
 
         if intent.intent_type == IntentType.TOOL_REQUEST and intent.tool_name:
@@ -572,27 +890,7 @@ class JarvisOrchestrator:
                 intent.tool_args,
                 store_user_message=store_user_message,
             )
-            if res.tool_events:
-                for ev in res.tool_events:
-                    yield {"type": "tool", **ev}
-            if res.pending_confirmation is not None:
-                yield {
-                    "type": "confirmation",
-                    "confirmation": {
-                        "id": res.pending_confirmation.id,
-                        "tool_name": res.pending_confirmation.tool_name,
-                        "arguments": res.pending_confirmation.arguments,
-                        "summary": res.pending_confirmation.summary,
-                        "warning": res.pending_confirmation.warning,
-                    },
-                }
-            yield {"type": "token", "delta": res.response_text}
-            yield {
-                "type": "done",
-                "content": res.response_text,
-                "session_id": session.id,
-                "used_tool": res.used_tool,
-            }
+            yield from self._yield_turn_result_events(session.id, res)
             return
 
         if not self.model_manager.is_ready:
@@ -683,17 +981,12 @@ class JarvisOrchestrator:
                         session_id=session.id,
                         tool_name=tool_name,
                         arguments=tool_args,
+                        originating_request=intent.raw_text,
                     )
-                    confirm_msg = f"Confirmation required before executing `{tool_name}`: {pending.summary}"
+                    confirm_msg = self._build_confirmation_prompt_text(pending)
                     yield {
                         "type": "confirmation",
-                        "confirmation": {
-                            "id": pending.id,
-                            "tool_name": pending.tool_name,
-                            "arguments": pending.arguments,
-                            "summary": pending.summary,
-                            "warning": pending.warning,
-                        },
+                        "confirmation": pending.to_public_dict(),
                     }
                     yield {"type": "token", "delta": confirm_msg}
                     accumulated = confirm_msg
@@ -840,10 +1133,11 @@ class JarvisOrchestrator:
                     session_id=session_id,
                     tool_name=tool_name,
                     arguments=tool_args,
+                    originating_request=user_text,
                 )
                 elapsed = round((time.perf_counter() - started) * 1000.0, 2)
                 return (
-                    f"Confirmation required before executing `{tool_name}`: {pending.summary}",
+                    self._build_confirmation_prompt_text(pending),
                     last_model,
                     elapsed,
                     tool_events,
@@ -881,6 +1175,23 @@ class JarvisOrchestrator:
             None,
         )
 
+    def _yield_turn_result_events(self, session_id: str, res: TurnResult) -> Iterator[dict[str, Any]]:
+        if res.tool_events:
+            for ev in res.tool_events:
+                yield {"type": "tool", **ev}
+        if res.pending_confirmation is not None:
+            yield {
+                "type": "confirmation",
+                "confirmation": res.pending_confirmation.to_public_dict(),
+            }
+        yield {"type": "token", "delta": res.response_text}
+        yield {
+            "type": "done",
+            "content": res.response_text,
+            "session_id": session_id,
+            "used_tool": res.used_tool,
+        }
+
     def _run_direct_tool_turn(
         self,
         session_id: str,
@@ -892,14 +1203,34 @@ class JarvisOrchestrator:
         if store_user_message:
             self.memory.add_message(session_id, "user", user_text)
 
+        # If favourite playlist is requested and not saved yet, clarify BEFORE prompting for permission
+        if (
+            tool_name == "spotify_control"
+            and str(tool_args.get("action") or "").lower() == "play_favourite"
+            and not str(tool_args.get("query") or "").strip()
+            and not self._get_saved_favourite_playlist()
+        ):
+            self._pending_clarifications[session_id] = {
+                "kind": "favourite_playlist",
+                "originating_request": user_text,
+            }
+            msg = (
+                "I don't know which playlist is your favourite yet, and Jarvis does not have "
+                "authenticated Spotify account access to read your library. "
+                "Which playlist name or Spotify playlist link should I remember as your favourite?"
+            )
+            self.memory.add_message(session_id, "assistant", msg, model_name="orchestrator")
+            return TurnResult(response_text=msg)
+
         tool_result = self.mcp.execute_tool(tool_name, tool_args, user_confirmed=False)
         if tool_result.requires_confirmation:
             pending = self.create_pending_confirmation(
                 session_id=session_id,
                 tool_name=tool_name,
                 arguments=tool_args,
+                originating_request=user_text,
             )
-            msg = f"Confirmation required before executing `{tool_name}`: {pending.summary}"
+            msg = self._build_confirmation_prompt_text(pending)
             self.memory.add_message(session_id, "assistant", msg, model_name="mcp-tool")
             return TurnResult(
                 response_text=msg,
@@ -908,6 +1239,16 @@ class JarvisOrchestrator:
             )
 
         self._record_tool_in_task_context(session_id, tool_name, tool_args, tool_result)
+
+        if tool_result.success and tool_result.output.get("needs_clarification"):
+            self._pending_clarifications[session_id] = {
+                "kind": str(tool_result.output.get("clarification_kind") or "favourite_playlist"),
+                "originating_request": user_text,
+            }
+            msg = str(tool_result.output.get("detail") or "Please provide more detail.")
+            self.memory.add_message(session_id, "assistant", msg, model_name="mcp-tool")
+            return TurnResult(response_text=msg, used_tool=tool_name, latency_ms=tool_result.duration_ms)
+
         if tool_result.success:
             formatted = self._format_tool_output(tool_name, tool_result.output)
         else:
@@ -960,6 +1301,15 @@ class JarvisOrchestrator:
                 "ram_mb": proc.get("ram_mb"),
                 "is_critical": proc.get("is_critical", False),
             }
+        elif tool_name == "open_application" and tool_args.get("app_name"):
+            entities["last_application"] = str(tool_args["app_name"]).strip().lower()
+        elif tool_name == "spotify_control":
+            entities["music_source"] = "spotify"
+            entities["last_application"] = "spotify"
+            act = str(tool_args.get("action") or "").lower()
+            query = str(tool_args.get("query") or "").strip()
+            if act in ("play_playlist", "play_favourite") and query:
+                entities["last_playlist"] = query
 
         self.memory.update_task_context(
             session_id=session_id,
@@ -998,6 +1348,20 @@ class JarvisOrchestrator:
         return tool_name, arguments
 
     @staticmethod
+    def _build_confirmation_prompt_text(pending: PendingAction) -> str:
+        tier_label = pending.risk_level.upper()
+        remember_hint = (
+            " Reply **yes** to proceed (I will remember this narrow permission for future use) or **cancel**."
+            if pending.risk_level == RiskLevel.LOW.value
+            else " Reply **yes** to confirm this action or **cancel**."
+        )
+        warn_part = f"\n{pending.warning}" if pending.warning else ""
+        return (
+            f"Confirmation required [{tier_label} RISK — `{pending.scope_label}`]: "
+            f"{pending.summary}{warn_part}{remember_hint}"
+        )
+
+    @staticmethod
     def _describe_guarded_action(tool_name: str, arguments: dict[str, Any]) -> str:
         if tool_name == "stop_process":
             name = arguments.get("process_name") or "process"
@@ -1006,12 +1370,22 @@ class JarvisOrchestrator:
             return f"Attempt to {mode} {name} (PID {pid})."
         if tool_name == "open_application":
             return f"Launch approved application '{arguments.get('app_name')}'."
+        if tool_name == "spotify_control":
+            act = str(arguments.get("action") or "play")
+            query = str(arguments.get("query") or "").strip()
+            if query:
+                return f"Run Spotify action '{act}' for '{query}'."
+            return f"Run Spotify action '{act}'."
+        if tool_name == "media_control":
+            return f"Send local media control '{arguments.get('action')}'."
         if tool_name == "open_website":
             return f"Open website {arguments.get('url')} in the default browser."
         if tool_name == "delete_file":
             return f"Permanently delete file '{arguments.get('path')}'."
         if tool_name == "rename_file":
             return f"Rename '{arguments.get('path')}' to '{arguments.get('new_name')}'."
+        if tool_name == "move_file":
+            return f"Move '{arguments.get('path')}' to '{arguments.get('destination_path')}'."
         if tool_name == "create_text_file":
             return f"Create text file '{arguments.get('path')}'."
         return f"Execute guarded tool '{tool_name}' with arguments {arguments}."
@@ -1035,6 +1409,7 @@ class JarvisOrchestrator:
         )
         self.actions.register("/voice", "Inspect optional local voice subsystem configuration", self._cmd_voice)
         self.actions.register("/tools", "List registered MCP tools and security tiers", self._cmd_tools)
+        self.actions.register("/permissions", "List or clear remembered permissions (/permissions clear)", self._cmd_permissions)
         self.actions.register("/history", "Show recent messages saved in SQLite for this session", self._cmd_history)
         self.actions.register("/clear", "Clear messages from the current session", self._cmd_clear)
         self.actions.register("/exit", "Exit Jarvis cleanly", self._cmd_exit)
@@ -1209,7 +1584,48 @@ class JarvisOrchestrator:
                 )
             lines.append("\nYou can ask me to inspect a PID or say \"Close it\" to request confirmation for closing the top non-critical application.")
             return "\n".join(lines)
+        if tool_name == "open_application":
+            app = output.get("app_name", "application")
+            if output.get("opened"):
+                target = output.get("target") or app
+                return f"Launched **{app}** (`{target}`)."
+            return f"Could not launch **{app}**: {output.get('detail', 'Application was not found.')}"
+        if tool_name == "spotify_control":
+            detail = str(output.get("detail") or "").strip()
+            if detail:
+                return detail
+            return f"Spotify action `{output.get('action')}` completed."
+        if tool_name == "media_control":
+            if output.get("executed"):
+                return f"Executed media control `{output.get('action')}`."
+            return f"Media control `{output.get('action')}` did not run: {output.get('detail', 'Unavailable on this OS.')}"
+        if tool_name == "open_website":
+            if output.get("opened"):
+                return f"Opened `{output.get('url')}` in your default browser."
+            return f"Could not open `{output.get('url')}`."
+        if tool_name in ("create_text_file", "rename_file", "move_file", "delete_file"):
+            if output.get("created"):
+                return f"Created `{output.get('path')}` ({output.get('bytes_written', 0)} bytes)."
+            if output.get("renamed"):
+                return f"Renamed `{output.get('old_path')}` to `{output.get('new_path')}`."
+            if output.get("moved"):
+                return f"Moved `{output.get('old_path')}` to `{output.get('new_path')}`."
+            if output.get("deleted"):
+                return f"Deleted `{output.get('path')}`."
         return f"```json\n{json.dumps(output, indent=2)}\n```"
+
+    def _cmd_permissions(self, args: list[str]) -> str:
+        if args and args[0].lower() == "clear":
+            count = self.permission_store.clear_permissions()
+            return f"Cleared {count} remembered permission(s)."
+        perms = self.permission_store.list_permissions(include_revoked=False)
+        if not perms:
+            return "No remembered permissions are currently granted."
+        lines = [f"Remembered Permissions ({len(perms)}):"]
+        for p in perms:
+            exp = p.expires_at or "No expiration"
+            lines.append(f"  - [#{p.id}] {p.scope_label} ({p.risk_level.upper()} | tool={p.tool_name} | expires={exp})")
+        return "\n".join(lines)
 
     def shutdown(self) -> None:
         self.logger.info("Shutting down Jarvis orchestrator.")
