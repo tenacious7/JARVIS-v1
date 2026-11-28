@@ -29,6 +29,9 @@ tool_policies:
   search_files: "read_only"
   read_text_file: "read_only"
   web_search: "read_only"
+  fetch_webpage: "read_only"
+  spotify_status: "read_only"
+  spotify_devices: "read_only"
 
   # Guarded actions — evaluated by risk level & scoped persistent consent
   open_application: "requires_confirmation"

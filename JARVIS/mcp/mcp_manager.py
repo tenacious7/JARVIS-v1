@@ -131,12 +131,35 @@ class MCPManager:
         tool_name: str,
         arguments: dict[str, Any] | None = None,
         user_confirmed: bool = False,
+        bypass_cache: bool = False,
+        timeout_seconds: float | None = None,
     ) -> ToolExecutionResult:
         return self.executor.execute(
             tool_name=tool_name,
             arguments=arguments,
             user_confirmed=user_confirmed,
+            bypass_cache=bypass_cache,
+            timeout_seconds=timeout_seconds,
         )
+
+    def execute_batch(
+        self,
+        calls: list[tuple[str, dict[str, Any]]],
+        user_confirmed: bool = False,
+        timeout_seconds: float | None = None,
+    ) -> list[ToolExecutionResult]:
+        return self.executor.execute_batch(
+            calls=calls,
+            user_confirmed=user_confirmed,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def clear_cache(self) -> None:
+        self.executor.clear_cache()
+
+    def shutdown(self) -> None:
+        self.web_plugin.close()
+        self.executor.shutdown()
 
     def status_summary(self) -> dict[str, Any]:
         tools = self.registry.list_tools()

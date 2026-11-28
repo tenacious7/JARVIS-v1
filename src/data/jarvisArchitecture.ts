@@ -69,11 +69,11 @@ export const ARCHITECTURE_STAGES: ArchitectureStage[] = [
   },
   {
     step: '02',
-    title: 'Local HTTP/SSE Server & Dark Desktop GUI',
+    title: 'Local HTTP/SSE Server, Spotify OAuth Callback & Dark Desktop GUI',
     modulePath: 'server/web_server.py · web/',
     phaseStatus: 'Implemented',
     summary:
-      'Zero-dependency Python ThreadingHTTPServer bound strictly to localhost with Origin protection, SSE token streaming, Markdown/code copy UI, live System Status, Top Processes monitor, and Settings.',
+      'Zero-dependency Python ThreadingHTTPServer bound strictly to 127.0.0.1:8765 with Origin protection, SSE token streaming, official Spotify OAuth /callback + Settings connect/disconnect UI, continuous voice controls, live System Status, and Permissions Manager.',
   },
   {
     step: '03',
@@ -81,7 +81,7 @@ export const ARCHITECTURE_STAGES: ArchitectureStage[] = [
     modulePath: 'core/model_detector.py · ai/ollama_provider.py',
     phaseStatus: 'Upgraded',
     summary:
-      'Dynamically detects installed Ollama models (zero auto-downloads), streams NDJSON tokens with cooperative Stop/Regenerate support, and exposes live temperature and model switching.',
+      'Dynamically detects installed Ollama models (zero auto-downloads), reuses persistent HTTP connection pools, streams NDJSON tokens with cooperative Stop/Regenerate support, and exposes live temperature and model switching.',
   },
   {
     step: '04',
@@ -93,19 +93,19 @@ export const ARCHITECTURE_STAGES: ArchitectureStage[] = [
   },
   {
     step: '05',
-    title: 'Three-Level Permissions, Confirmation State Machine & 26 MCP Tools',
-    modulePath: 'security/ · core/confirmation_manager.py · agents/ · mcp/',
-    phaseStatus: 'Phase 4 Upgraded',
+    title: 'Three-Level Permissions, Spotify Web API & 30 MCP Tools',
+    modulePath: 'security/ · agents/desktop/spotify_web_api.py · agents/web/ · mcp/',
+    phaseStatus: 'Phase 5 + Spotify OAuth',
     summary:
-      '26 registered tools with unique pending action IDs (direct single-execution confirmation without LLM loops), SQLite-persisted narrow consent & GUI Permissions Manager, high-risk non-rememberable guards, Windows Spotify URI + GSMTC playback verification, and confined file operations.',
+      '30 registered tools with concurrent read-only batch execution, short-TTL safe read cache, official Spotipy Spotify Web API OAuth & verified playback/device control (with automatic Windows GSMTC fallback), real multi-provider web_search + SSRF-hardened fetch_webpage, and SQLite-persisted narrow consent.',
   },
   {
     step: '06',
-    title: 'Local Voice System (Push-to-Talk, Piper & Wake Word)',
-    modulePath: 'voice/ · config/voice.yaml',
-    phaseStatus: 'Ready (Manual Model Setup)',
+    title: 'Continuous Multi-Segment Voice & Streaming Piper TTS',
+    modulePath: 'voice/recording_session.py · voice/streaming_tts.py',
+    phaseStatus: 'Phase 5 Upgraded',
     summary:
-      'Browser WAV & local mic push-to-talk via Whisper.cpp, Piper TTS that strips markdown and skips code blocks with immediate interruption, and optional off-by-default "Hey Jarvis" wake word.',
+      'Continuous Pause/Resume multi-segment voice capture (never auto-submits on silence) with VAD and incremental Whisper.cpp transcription, plus sentence-level streaming Piper TTS that starts speaking before the LLM finishes with instant interruption.',
   },
 ];
 
@@ -129,6 +129,11 @@ export const DEPENDENCY_LIST = [
     name: 'psutil (>=5.9.0)',
     scope: 'Optional Recommended',
     purpose: 'Improves live per-process CPU, RAM, and executable path inspection on Windows (PowerShell fallback included).',
+  },
+  {
+    name: 'spotipy (>=2.24.0,<3.0)',
+    scope: 'Optional Spotify',
+    purpose: 'Official Spotify Web API OAuth & verified playback/device control via existing 127.0.0.1:8765/callback (graceful Windows fallback when absent).',
   },
   {
     name: 'sounddevice / piper-tts / openwakeword',

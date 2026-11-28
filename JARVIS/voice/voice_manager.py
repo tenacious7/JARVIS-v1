@@ -1,8 +1,9 @@
 """Unified optional voice manager for Jarvis.
 
 Coordinates:
-- Push-to-talk (browser WAV upload or local microphone capture -> Whisper.cpp)
-- Piper TTS synthesis (markdown-cleaned) + interruptible playback
+- Continuous multi-segment voice recording sessions (Start / Pause / Resume / Finish & Send)
+  with PCM VAD, deduplication, and incremental Whisper.cpp transcription
+- Warm Piper TTS synthesis + sentence-level streaming TTS pipeline with instant interruption
 - Optional continuous listening ("Hey Jarvis" via openWakeWord)
 - Pipecat local-only pipeline topology diagnostics
 
@@ -13,12 +14,16 @@ from __future__ import annotations
 
 import logging
 import tempfile
+import threading
+import wave
 from pathlib import Path
 from typing import Any, Callable
 
 from voice.audio_manager import AudioDeviceStatus, AudioManager
 from voice.pipecat_pipeline import PipecatLocalPipeline
-from voice.speech_to_text import WhisperCppSTT
+from voice.recording_session import VoiceSessionManager
+from voice.speech_to_text import WhisperCppSTT, merge_transcript_segments
+from voice.streaming_tts import StreamingTTSPipeline
 from voice.text_to_speech import PiperTTS, strip_markdown_for_speech
 from voice.wake_word import VoiceComponentStatus, WakeWordDetector
 
@@ -54,7 +59,55 @@ class VoiceManager:
             tts=self.tts,
             orchestrator_callback=orchestrator_callback,
         )
+
+        # Continuous multi-segment voice recording session manager
+        self.recording_sessions = VoiceSessionManager(
+            transcribe_fn=self.stt.transcribe_wav_bytes,
+            merge_fn=merge_transcript_segments,
+            is_stt_ready_fn=self._stt_ready_check,
+        )
+
+        # Sentence-level streaming TTS pipeline for low-latency incremental local speech
+        self.streaming_tts = StreamingTTSPipeline(
+            synthesize_bytes_fn=self.tts.synthesize_to_bytes,
+            play_wav_bytes_fn=self._play_wav_bytes_blocking,
+            stop_playback_fn=self.audio.stop_playback,
+        )
+
         self._last_error: str | None = None
+
+    def _stt_ready_check(self) -> tuple[bool, str]:
+        st = self.stt.get_status()
+        return st.ready, st.detail
+
+    def _play_wav_bytes_blocking(self, wav_bytes: bytes, cancel_event: threading.Event) -> None:
+        """Play synthesized WAV bytes synchronously while remaining immediately interruptible."""
+        if cancel_event.is_set() or not wav_bytes:
+            return
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+                tmp.write(wav_bytes)
+                tmp_path = Path(tmp.name)
+
+            # Calculate audio duration so sequential playback never overlaps or cuts off early
+            dur_s = 0.0
+            try:
+                with wave.open(str(tmp_path), "rb") as wf:
+                    dur_s = wf.getnframes() / float(wf.getframerate() or 16000)
+            except Exception:
+                dur_s = 1.0
+
+            self.audio.play_wav_async(tmp_path)
+            cancel_event.wait(min(dur_s + 0.08, 120.0))
+            if cancel_event.is_set():
+                self.audio.stop_playback()
+        finally:
+            if tmp_path and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
 
     def apply_settings(self, voice_settings: dict[str, Any]) -> None:
         """Apply persisted user voice settings safely at runtime."""
@@ -85,6 +138,21 @@ class VoiceManager:
             if not self.continuous_listening_enabled:
                 self.stop_continuous_listening()
 
+        # Warm up Piper asynchronously when voice + TTS are turned on and ready
+        if self.enabled and self.tts.enabled and self.tts.get_status().ready and not self.tts.is_warmed_up:
+            self.warmup_tts_async()
+
+    def warmup_tts_async(self) -> None:
+        """Preload local Piper engine on a daemon thread so first speech starts fast."""
+        def _run() -> None:
+            ok, msg = self.tts.warmup()
+            if ok:
+                self._logger.info("Piper TTS warmup: %s", msg)
+            else:
+                self._logger.debug("Piper TTS warmup skipped: %s", msg)
+
+        threading.Thread(target=_run, name="jarvis-tts-warmup", daemon=True).start()
+
     def transcribe_wav_bytes(self, wav_bytes: bytes) -> tuple[bool, str]:
         """Transcribe uploaded push-to-talk WAV bytes locally using Whisper.cpp."""
         if not self.audio.validate_wav_bytes(wav_bytes):
@@ -97,30 +165,20 @@ class VoiceManager:
                 f"Local speech recognition (Whisper.cpp) is not ready: {stt_status.detail}",
             )
 
-        tmp_path: Path | None = None
         try:
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-                tmp.write(wav_bytes)
-                tmp_path = Path(tmp.name)
-            transcript = self.stt.transcribe_wav(tmp_path)
+            transcript = self.stt.transcribe_wav_bytes(wav_bytes)
             return True, transcript
         except Exception as exc:
             self._last_error = str(exc)
             self._logger.error("STT transcription error: %s", exc)
             return False, f"Speech recognition failed: {exc}"
-        finally:
-            if tmp_path and tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
 
     def push_to_talk_local_mic(self, duration_seconds: float = 5.0) -> tuple[bool, str]:
         """Record directly from the local microphone and transcribe via Whisper.cpp."""
         if not self.enabled:
             return False, "Voice subsystem is disabled in Settings."
 
-        self.stop_speaking()  # Interrupt any ongoing playback immediately
+        self.stop_speaking()
         stt_status = self.stt.get_status()
         if not stt_status.ready:
             return False, f"Whisper.cpp is not ready: {stt_status.detail}"
@@ -142,7 +200,7 @@ class VoiceManager:
                     pass
 
     def synthesize_response(self, text: str, play_locally: bool = False) -> tuple[bool, Path | None, str]:
-        """Synthesize assistant text via Piper after cleaning markdown & code blocks."""
+        """Synthesize assistant text via warm Piper engine after cleaning markdown & code blocks."""
         if not self.enabled:
             return False, None, "Voice output is disabled in Settings."
 
@@ -159,7 +217,8 @@ class VoiceManager:
         out_wav = out_dir / "latest_response.wav"
 
         try:
-            self.stop_speaking()
+            if play_locally:
+                self.stop_speaking()
             wav_path = self.tts.synthesize_to_wav(clean, out_wav)
             if play_locally:
                 self.audio.play_wav_async(wav_path)
@@ -169,8 +228,27 @@ class VoiceManager:
             self._logger.error("Piper TTS error: %s", exc)
             return False, None, f"TTS synthesis failed: {exc}"
 
+    def synthesize_sentence_bytes(self, sentence: str) -> tuple[bool, bytes, str]:
+        """Low-latency sentence synthesis returning raw WAV bytes without touching disk."""
+        if not self.enabled:
+            return False, b"", "Voice output is disabled in Settings."
+        clean = strip_markdown_for_speech(sentence)
+        if not clean:
+            return False, b"", "Nothing speakable in sentence."
+        tts_status = self.tts.get_status()
+        if not tts_status.ready:
+            return False, b"", f"Local Piper TTS is not ready: {tts_status.detail}"
+        try:
+            wav_bytes = self.tts.synthesize_to_bytes(clean)
+            return True, wav_bytes, "ok"
+        except Exception as exc:
+            self._last_error = str(exc)
+            self._logger.error("Streaming Piper sentence error: %s", exc)
+            return False, b"", f"TTS synthesis failed: {exc}"
+
     def stop_speaking(self) -> None:
-        """Immediately interrupt active local TTS playback."""
+        """Immediately interrupt active local TTS playback and drain streaming TTS queues."""
+        self.streaming_tts.stop()
         self.audio.stop_playback()
 
     def start_continuous_listening(self, on_wake: Callable[[str], None] | None = None) -> tuple[bool, str]:
@@ -192,6 +270,14 @@ class VoiceManager:
     def stop_continuous_listening(self) -> None:
         self.continuous_listening_enabled = False
         self.wake_word.stop_listening()
+
+    def shutdown(self) -> None:
+        """Cleanly stop playback, wake word, and persistent STT/TTS workers."""
+        self.stop_continuous_listening()
+        self.streaming_tts.shutdown()
+        self.audio.stop_playback()
+        self.tts.shutdown()
+        self.stt.shutdown()
 
     def component_statuses(self) -> list[VoiceComponentStatus]:
         return [
@@ -219,7 +305,8 @@ class VoiceManager:
         return {
             "enabled": self.enabled,
             "continuous_listening": self.continuous_listening_enabled and self.wake_word.is_listening,
-            "speaking": self.audio.is_playing,
+            "speaking": self.audio.is_playing or self.streaming_tts.is_speaking,
+            "tts_warmed_up": self.tts.is_warmed_up,
             "wake_phrase": self.wake_phrase,
             "speech_speed": self.tts.speech_speed,
             "tts_voice_path": str(self.tts.voice_model_path) if self.tts.voice_model_path else "",

@@ -73,8 +73,24 @@ _PLAY_PREVIOUS_PLAYLIST_RE = re.compile(
     r"^\s*(?:please\s+)?play\s+(?:the\s+)?(?:previous|last)\s+playlist\s*[.!?]?\s*$",
     re.I,
 )
-_PLAY_LIKED_SONGS_RE = re.compile(
-    r"^\s*(?:please\s+)?play\s+(?:my\s+)?liked\s+songs?(?:\s+(?:on|in)\s+spotify)?\s*[.!?]?\s*$",
+_PLAY_SAVED_TRACKS_RE = re.compile(
+    r"^\s*(?:please\s+)?play\s+(?:my\s+)?(?:saved|liked)\s+(?:songs?|tracks?|music)(?:\s+(?:on|in)\s+spotify)?\s*[.!?]?\s*$",
+    re.I,
+)
+_SPOTIFY_STATUS_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:(?:check\s+|show\s+)?spotify\s+(?:playback\s+)?status|what(?:'s|\s+is)\s+(?:currently\s+)?playing(?:\s+on\s+spotify)?|current\s+spotify\s+(?:track|song|status))\s*[.!?]?\s*$",
+    re.I,
+)
+_SPOTIFY_DEVICES_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:list|show|check|get)\s+(?:my\s+|available\s+)?spotify\s+devices?\s*[.!?]?\s*$|^\s*spotify\s+devices?\s*[.!?]?\s*$",
+    re.I,
+)
+_SPOTIFY_SELECT_DEVICE_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:switch|transfer|move)\s+spotify(?:\s+playback)?\s+to\s+(.+?)\s*[.!?]?\s*$|^\s*(?:please\s+)?(?:select|use)\s+spotify\s+device\s+(.+?)\s*[.!?]?\s*$",
+    re.I,
+)
+_SPOTIFY_VOL_SET_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:set\s+)?(?:spotify\s+)?volume\s+(?:to\s+)?(\d{1,3})\s*%?\s*[.!?]?\s*$",
     re.I,
 )
 _PLAY_PLAYLIST_NAMED_RE = re.compile(
@@ -130,6 +146,20 @@ _USE_SAME_APP_RE = re.compile(
 
 _NON_MUSIC_PLAY_GUARD = re.compile(
     r"\b(?:game|chess|video|movie|role|pretend|with\s+me|a\s+joke)\b",
+    re.I,
+)
+
+# Deterministic web search vs. website opening vs. webpage content extraction
+_WEB_SEARCH_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:search\s+(?:the\s+web|online|internet)\s+for|web\s+search(?:\s+for)?|google|look\s+up\s+(?:online\s+)?)\s+(.+?)\s*[.!?]?\s*$",
+    re.I,
+)
+_FETCH_WEBPAGE_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:read|summarize|extract(?:\s+(?:text|content|info|information))?\s+from|fetch|inspect)\s+(?:the\s+(?:page|website|url|article)\s+)?(https?://\S+|(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/\S*)?)\s*[.!?]?\s*$",
+    re.I,
+)
+_OPEN_WEBSITE_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:open|visit|go\s+to|launch|browse(?:\s+to)?)\s+(?:(?:the\s+)?(?:website|site|url|page)\s+)?(https?://\S+|(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/\S*)?)\s*[.!?]?\s*$",
     re.I,
 )
 
@@ -220,7 +250,44 @@ class IntentRouter:
                     },
                 )
 
-        # ---- Volume & Playback Transport ----
+        # ---- Spotify Status, Devices, Exact Volume & Playback Transport ----
+        if _SPOTIFY_STATUS_RE.match(text):
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="spotify_status",
+                tool_args={},
+            )
+
+        if _SPOTIFY_DEVICES_RE.match(text):
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="spotify_devices",
+                tool_args={},
+            )
+
+        m_dev = _SPOTIFY_SELECT_DEVICE_RE.match(text)
+        if m_dev:
+            target_dev = (m_dev.group(1) or m_dev.group(2) or "").strip()
+            if target_dev:
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="spotify_control",
+                    tool_args={"action": "select_device", "device": target_dev},
+                )
+
+        m_vol_set = _SPOTIFY_VOL_SET_RE.match(text)
+        if m_vol_set:
+            pct = max(0, min(100, int(m_vol_set.group(1))))
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="spotify_control",
+                tool_args={"action": "volume_set", "volume_percent": pct},
+            )
+
         if _VOL_UP_RE.match(text):
             return RoutedIntent(
                 intent_type=IntentType.TOOL_REQUEST,
@@ -326,12 +393,12 @@ class IntentRouter:
                 tool_args={"action": "play_favourite"},
             )
 
-        if _PLAY_LIKED_SONGS_RE.match(text):
+        if _PLAY_SAVED_TRACKS_RE.match(text):
             return RoutedIntent(
                 intent_type=IntentType.TOOL_REQUEST,
                 raw_text=text,
                 tool_name="spotify_control",
-                tool_args={"action": "play_liked"},
+                tool_args={"action": "play_saved"},
             )
 
         m_pl = _PLAY_PLAYLIST_NAMED_RE.match(text)
@@ -377,6 +444,42 @@ class IntentRouter:
                     raw_text=text,
                     tool_name="open_application",
                     tool_args={"app_name": last_app},
+                )
+
+        # ---- Web Search, Webpage Extraction, and Website Opening (Clearly Distinguished) ----
+        m_search = _WEB_SEARCH_RE.match(text)
+        if m_search:
+            q = re.sub(r"\s+online\s*$", "", m_search.group(1).strip(), flags=re.I).strip()
+            if q:
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="web_search",
+                    tool_args={"query": q, "max_results": 5},
+                )
+
+        m_fetch = _FETCH_WEBPAGE_RE.match(text)
+        if m_fetch:
+            raw_u = m_fetch.group(1).strip().rstrip(".,;)")
+            if raw_u:
+                normalized = raw_u if "://" in raw_u else f"https://{raw_u}"
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="fetch_webpage",
+                    tool_args={"url": normalized},
+                )
+
+        m_site = _OPEN_WEBSITE_RE.match(text)
+        if m_site:
+            raw_u = m_site.group(1).strip().rstrip(".,;)")
+            if raw_u and raw_u.lower() not in APPROVED_WINDOWS_APPS:
+                normalized = raw_u if "://" in raw_u else f"https://{raw_u}"
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="open_website",
+                    tool_args={"url": normalized},
                 )
 
         m_app = _OPEN_APP_RE.match(text)

@@ -116,9 +116,24 @@
 
           <!-- Chat Input Composer -->
           <div class="composer-wrap">
-            <div class="voice-banner hidden" id="voice-banner">
-              <span id="voice-banner-text">Recording microphone audio...</span>
-              <button type="button" class="btn-inline" id="btn-stop-voice-banner">Stop</button>
+            <div class="voice-banner hidden" id="voice-banner" role="region" aria-label="Voice recording controls">
+              <div class="voice-banner-top">
+                <div class="voice-banner-meta">
+                  <span class="voice-dot" id="voice-dot" aria-hidden="true"></span>
+                  <span class="voice-state-label" id="voice-banner-text">Listening...</span>
+                  <span class="voice-timer" id="voice-timer">00:00</span>
+                  <div class="voice-vad-meter" title="Live microphone level" aria-hidden="true">
+                    <div class="voice-vad-fill" id="voice-vad-fill"></div>
+                  </div>
+                  <span class="voice-segment-count" id="voice-segment-count">0 segments</span>
+                </div>
+                <div class="voice-banner-actions">
+                  <button type="button" class="btn-ghost-sm" id="btn-voice-pause">Pause</button>
+                  <button type="button" class="btn-primary-sm" id="btn-voice-finish">Finish &amp; Send</button>
+                  <button type="button" class="btn-ghost-sm" id="btn-voice-cancel">Cancel</button>
+                </div>
+              </div>
+              <div class="voice-partial-preview hidden" id="voice-partial-preview"></div>
             </div>
 
             <div class="composer-box">
@@ -130,7 +145,7 @@
               ></textarea>
               <div class="composer-controls">
                 <div class="composer-left-tools">
-                  <button type="button" class="btn-icon-round" id="btn-mic" title="Push-to-talk voice input" aria-label="Push-to-talk microphone">
+                  <button type="button" class="btn-icon-round" id="btn-mic" title="Start continuous voice recording" aria-label="Continuous voice microphone">
                     <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7">
                       <rect x="7.2" y="2.8" width="5.6" height="9.2" rx="2.8"/>
                       <path d="M4.5 9.5a5.5 5.5 0 0 0 11 0M10 15v2.5M7.2 17.5h5.6"/>
@@ -139,6 +154,7 @@
                   <button type="button" class="btn-ghost-sm hidden" id="btn-interrupt-speech" title="Stop Jarvis speaking immediately">
                     Stop speaking
                   </button>
+                  <span class="assistant-state-badge hidden" id="assistant-state-badge">Idle</span>
                   <span class="voice-status-text" id="composer-voice-status">Voice disabled</span>
                 </div>
 
@@ -329,6 +345,25 @@
                 </div>
                 <div id="memory-facts-list" class="facts-list"></div>
               </div>
+            </div>
+
+            <!-- Spotify Web API (Official OAuth) -->
+            <div class="sub-panel" id="spotify-integration-panel">
+              <div class="sub-panel-header">
+                <div>
+                  <h3>Spotify Web API (Official OAuth)</h3>
+                  <p class="panel-sub-inline">
+                    Uses <code>SPOTIFY_CLIENT_ID</code> &amp; <code>SPOTIFY_CLIENT_SECRET</code> from environment variables with callback <code id="spotify-redirect-uri">http://127.0.0.1:8765/callback</code>. Tokens stay in local cache and are never exposed.
+                  </p>
+                </div>
+                <div class="spotify-actions">
+                  <button type="button" class="btn-primary" id="btn-spotify-connect">Connect Spotify</button>
+                  <button type="button" class="btn-ghost-sm" id="btn-spotify-refresh-devices">Refresh Devices</button>
+                  <button type="button" class="btn-danger-sm hidden" id="btn-spotify-disconnect">Disconnect</button>
+                </div>
+              </div>
+              <div id="spotify-status-summary" class="topbar-meta spotify-status-line">Checking Spotify status...</div>
+              <div id="spotify-devices-list" class="policy-list"></div>
             </div>
 
             <!-- Permissions Manager (Full Width) -->

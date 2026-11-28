@@ -44,6 +44,22 @@ class OllamaProvider(BaseLLMProvider):
         self.connect_timeout = connect_timeout
         self.request_timeout = request_timeout
         self.default_options = dict(default_options or {})
+        self._http_client: Any = (
+            httpx.Client(
+                base_url=self.base_url,
+                timeout=httpx.Timeout(request_timeout, connect=connect_timeout),
+            )
+            if httpx is not None
+            else None
+        )
+
+    def close(self) -> None:
+        if self._http_client is not None:
+            try:
+                self._http_client.close()
+            except Exception:
+                pass
+            self._http_client = None
 
     def set_temperature(self, temperature: float) -> None:
         clamped = max(0.0, min(2.0, float(temperature)))
@@ -54,9 +70,9 @@ class OllamaProvider(BaseLLMProvider):
 
     def _http_get_json(self, path: str, timeout: float) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
-        if httpx is not None:
+        if self._http_client is not None:
             try:
-                response = httpx.get(url, timeout=timeout)
+                response = self._http_client.get(path, timeout=timeout)
                 response.raise_for_status()
                 return response.json()
             except Exception as exc:
@@ -77,9 +93,9 @@ class OllamaProvider(BaseLLMProvider):
         timeout: float,
     ) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
-        if httpx is not None:
+        if self._http_client is not None:
             try:
-                response = httpx.post(url, json=payload, timeout=timeout)
+                response = self._http_client.post(path, json=payload, timeout=timeout)
                 response.raise_for_status()
                 return response.json()
             except Exception as exc:
@@ -194,9 +210,9 @@ class OllamaProvider(BaseLLMProvider):
         payload = self._build_chat_payload(model, messages, options, stream=True)
         url = f"{self.base_url}/api/chat"
 
-        if httpx is not None:
+        if self._http_client is not None:
             try:
-                with httpx.stream("POST", url, json=payload, timeout=self.request_timeout) as response:
+                with self._http_client.stream("POST", "/api/chat", json=payload, timeout=self.request_timeout) as response:
                     response.raise_for_status()
                     for raw_line in response.iter_lines():
                         if cancel_event and cancel_event.is_set():

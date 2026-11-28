@@ -7,6 +7,7 @@ Binds only to 127.0.0.1 and validates Origin on state-changing requests.
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import mimetypes
@@ -93,6 +94,84 @@ class JarvisRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _send_html(self, html_body: str, status: int = HTTPStatus.OK) -> None:
+        raw = html_body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _handle_spotify_oauth_callback(self, query: dict[str, list[str]]) -> None:
+        """Handle official Spotify OAuth redirect on the existing JARVIS server (/callback)."""
+        code = (query.get("code") or [""])[0]
+        state = (query.get("state") or [""])[0]
+        oauth_error = (query.get("error") or [""])[0] or None
+
+        ok, status_payload, err_msg = self.orchestrator.spotify_web_api.complete_auth(
+            code=code,
+            state=state,
+            error=oauth_error,
+        )
+
+        if ok:
+            acct = str(status_payload.get("account_name") or "Spotify")
+            prod = str(status_payload.get("account_product") or "unknown").title()
+            heading = "Spotify Connected"
+            message = f"Connected to Spotify as {acct} ({prod}). You can close this window and return to JARVIS."
+        else:
+            heading = "Spotify Connection Failed"
+            message = err_msg or "Spotify authorization did not complete."
+
+        # Safe JSON payload for window.opener.postMessage (strictly zero tokens/secrets)
+        msg_payload = json.dumps(
+            {
+                "type": "SPOTIFY_OAUTH_RESULT",
+                "ok": ok,
+                "message": message,
+            },
+            ensure_ascii=False,
+        ).replace("<", "\\u003c")
+
+        safe_heading = html.escape(heading)
+        safe_message = html.escape(message)
+        badge_color = "#10b981" if ok else "#ef4444"
+
+        page = (
+            "<!DOCTYPE html><html lang='en'><head><meta charset='UTF-8' />"
+            "<meta name='viewport' content='width=device-width, initial-scale=1.0' />"
+            f"<title>{safe_heading} — JARVIS</title>"
+            "<style>"
+            "body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;"
+            "background:#0b0f17;color:#e5e7eb;font-family:system-ui,-apple-system,Segoe UI,sans-serif;}"
+            ".card{max-width:440px;padding:28px;border-radius:14px;background:#111827;"
+            "border:1px solid #1f2937;text-align:center;box-shadow:0 16px 40px rgba(0,0,0,.45);}"
+            f".dot{{width:12px;height:12px;border-radius:50%;background:{badge_color};margin:0 auto 14px;}}"
+            "h1{margin:0 0 10px;font-size:1.2rem;font-weight:600;}"
+            "p{margin:0 0 18px;font-size:.92rem;line-height:1.5;color:#9ca3af;}"
+            "a{display:inline-block;padding:8px 16px;border-radius:8px;background:#1f2937;"
+            "color:#f3f4f6;text-decoration:none;font-size:.88rem;border:1px solid #374151;}"
+            "a:hover{background:#374151;}"
+            "</style></head><body><div class='card'>"
+            "<div class='dot'></div>"
+            f"<h1>{safe_heading}</h1>"
+            f"<p>{safe_message}</p>"
+            "<a href='/'>Return to JARVIS</a>"
+            "</div><script>"
+            f"const payload = {msg_payload};"
+            "try {"
+            "  if (window.opener && !window.opener.closed) {"
+            "    window.opener.postMessage(payload, window.location.origin);"
+            "    setTimeout(() => window.close(), 600);"
+            "  }"
+            "} catch (_) {}"
+            "</script></body></html>"
+        )
+        self._send_html(page, status=HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST)
+
     def _read_body_bytes(self, max_bytes: int = 12 * 1024 * 1024) -> bytes:
         raw_len = self.headers.get("Content-Length")
         if not raw_len:
@@ -163,12 +242,33 @@ class JarvisRequestHandler(BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query)
 
         try:
+            if path in ("/callback", "/callback/"):
+                self._handle_spotify_oauth_callback(query)
+                return
+
             if path == "/api/health":
                 self._send_json({"status": "ok", "app": "Jarvis"})
                 return
 
             if path == "/api/status":
                 self._send_json(self.orchestrator.get_live_status_snapshot())
+                return
+
+            if path == "/api/spotify/status":
+                self._send_json(self.orchestrator.spotify_web_api.get_status(include_devices=True))
+                return
+
+            if path == "/api/spotify/auth-url":
+                ok, url, err = self.orchestrator.spotify_web_api.begin_auth()
+                self._send_json(
+                    {"ok": ok, "url": url if ok else "", "error": None if ok else err},
+                    status=HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST,
+                )
+                return
+
+            if path == "/api/spotify/devices":
+                dev_res = self.orchestrator.spotify_web_api.list_devices()
+                self._send_json(dev_res, status=HTTPStatus.OK if dev_res.get("ok") else HTTPStatus.BAD_REQUEST)
                 return
 
             if path == "/api/processes":
@@ -364,6 +464,72 @@ class JarvisRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            if path == "/api/voice/session/start":
+                sess = self.orchestrator.voice.recording_sessions.start_session()
+                self._send_json(
+                    {
+                        "ok": True,
+                        "session_id": sess.session_id,
+                        "state": sess.state,
+                    },
+                    status=HTTPStatus.CREATED,
+                )
+                return
+
+            if path.startswith("/api/voice/session/"):
+                parts = [p for p in path[len("/api/voice/session/") :].split("/") if p]
+                if len(parts) == 2:
+                    vs_id, action = parts[0], parts[1]
+                    mgr = self.orchestrator.voice.recording_sessions
+                    if action == "segment":
+                        wav_bytes = self._read_body_bytes(max_bytes=12 * 1024 * 1024)
+                        raw_idx = self.headers.get("X-Segment-Index")
+                        seg_idx = int(raw_idx) if (raw_idx is not None and raw_idx.lstrip("-").isdigit()) else None
+                        ok, payload, err = mgr.append_segment(
+                            session_id=vs_id,
+                            wav_bytes=wav_bytes,
+                            segment_index=seg_idx,
+                            transcribe_incrementally=True,
+                        )
+                        self._send_json(
+                            {"ok": ok, **payload, "error": err},
+                            status=HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    if action == "pause":
+                        ok, payload, err = mgr.pause_session(vs_id)
+                        self._send_json(
+                            {"ok": ok, **payload, "error": err},
+                            status=HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    if action == "resume":
+                        ok, payload, err = mgr.resume_session(vs_id)
+                        self._send_json(
+                            {"ok": ok, **payload, "error": err},
+                            status=HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    if action == "finalize":
+                        ok, payload, err = mgr.finalize_session(vs_id)
+                        self._send_json(
+                            {"ok": ok, **payload, "error": err},
+                            status=HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    if action == "cancel":
+                        ok, msg = mgr.cancel_session(vs_id)
+                        self._send_json(
+                            {"ok": ok, "message": msg},
+                            status=HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+
+            if path == "/api/voice/warmup":
+                ok, detail = self.orchestrator.voice.tts.warmup()
+                self._send_json({"ok": ok, "detail": detail})
+                return
+
             if path == "/api/voice/transcribe":
                 content_type = (self.headers.get("Content-Type") or "").lower()
                 if "audio/wav" in content_type or "application/octet-stream" in content_type:
@@ -381,17 +547,21 @@ class JarvisRequestHandler(BaseHTTPRequestHandler):
                 body = self._read_json_body()
                 text = str(body.get("text") or "").strip()
                 play_locally = bool(body.get("play_locally", False))
+                if not play_locally:
+                    ok, wav_bytes, detail = self.orchestrator.voice.synthesize_sentence_bytes(text)
+                    if not ok or not wav_bytes:
+                        self._send_json({"ok": False, "error": detail}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    self._send_bytes(wav_bytes, content_type="audio/wav")
+                    return
                 ok, wav_path, detail = self.orchestrator.voice.synthesize_response(
                     text=text,
-                    play_locally=play_locally,
+                    play_locally=True,
                 )
                 if not ok or wav_path is None:
                     self._send_json({"ok": False, "error": detail}, status=HTTPStatus.BAD_REQUEST)
                     return
-                if play_locally:
-                    self._send_json({"ok": True, "detail": detail})
-                    return
-                self._send_bytes(wav_path.read_bytes(), content_type="audio/wav")
+                self._send_json({"ok": True, "detail": detail})
                 return
 
             if path == "/api/voice/stop":
@@ -408,6 +578,11 @@ class JarvisRequestHandler(BaseHTTPRequestHandler):
                 else:
                     self.orchestrator.voice.stop_continuous_listening()
                     self._send_json({"ok": True, "listening": False, "message": "Continuous listening stopped."})
+                return
+
+            if path == "/api/spotify/disconnect":
+                status_payload = self.orchestrator.spotify_web_api.disconnect()
+                self._send_json({"ok": True, "status": status_payload})
                 return
 
             if path == "/api/tools/request-stop-process":

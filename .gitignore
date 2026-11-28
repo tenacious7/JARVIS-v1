@@ -6,3 +6,5 @@ coverage/
 *.log
 .env*
 !.env.example
+*spotify_token_cache.json
+.cache*

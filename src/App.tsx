@@ -58,8 +58,9 @@ const INITIAL_TERMINAL: TerminalLine[] = [
       '',
       '[ OLLAMA ] Connected (local 127.0.0.1:11434)',
       '[ MODEL  ] qwen2.5:3b (Auto-detected Qwen model)',
-      '[ VOICE  ] Disabled (Push-to-Talk & Piper optional)',
-      '[ MCP    ] Initialized (26 registered tools)',
+      '[ VOICE  ] Continuous multi-segment STT & streaming Piper TTS ready (optional)',
+      '[ MCP    ] Initialized (30 registered tools)',
+      '[ SPOTIFY] Official Spotify Web API OAuth on 127.0.0.1:8765/callback (Windows fallback ready)',
       '[ MEMORY ] SQLite + FTS5 conversational memory & persistent permissions ready',
       '[ WEB UI ] http://127.0.0.1:8765 (default mode; --cli for terminal)',
       '',
@@ -145,7 +146,7 @@ export default function App() {
         '  Model      : qwen2.5:3b',
         '  Web GUI    : http://127.0.0.1:8765 (Localhost only)',
         '  Voice      : Push-to-Talk / Piper / Wake Word (manual model setup)',
-        '  MCP Tools  : 26 registered (System, Processes, Desktop/Spotify, Confined Files, Web)',
+        '  MCP Tools  : 30 registered (System, Processes, Desktop/Spotify Web API, Confined Files, Web)',
         `  Memory DB  : JARVIS\\data\\jarvis.db (SQLite + FTS5 + Persistent Permissions, messages=${simHistory.length})`,
         '  Host       : Dynamic OS CPU / RAM / NVIDIA GTX 1650 VRAM detection',
       ].join('\n');
@@ -159,8 +160,8 @@ export default function App() {
     } else if (cmd === '/voice') {
       reply = [
         'Voice Subsystem: Configurable locally (no auto-downloads)',
-        '  Push-to-Talk   : Whisper.cpp (browser WAV upload or local mic)',
-        '  Text-to-Speech : Piper ONNX (strips markdown & skips code blocks)',
+        '  Voice Capture  : Continuous multi-segment Pause/Resume + VAD + Whisper.cpp',
+        '  Text-to-Speech : Sentence-level streaming Piper ONNX with instant interruption',
         '  Wake Word      : openWakeWord ("Hey Jarvis", off by default)',
       ].join('\n');
     } else if (cmd === '/permissions') {
@@ -172,11 +173,11 @@ export default function App() {
       ].join('\n');
     } else if (cmd === '/tools') {
       reply = [
-        'Registered MCP Tools (26):',
+        'Registered MCP Tools (30):',
         '  System & Process : get_local_time, get_system_summary, get_memory_usage, get_cpu_usage, get_gpu_status, get_disk_usage, get_top_memory_processes, get_top_processes, inspect_process, stop_process [confirm]',
-        '  Desktop & Media  : list_installed_apps, open_application [confirm], open_folder [confirm], open_file [confirm], open_website [confirm], media_control, spotify_control [confirm]',
+        '  Desktop & Spotify: list_installed_apps, open_application [confirm], open_folder [confirm], open_file [confirm], open_website [confirm], browser_open_url [confirm], media_control [confirm], spotify_control [confirm], spotify_status, spotify_devices',
         '  Confined Files   : list_files, search_files, read_text_file, create_text_file [confirm], rename_file [confirm], move_file [confirm], delete_file [high-risk confirm]',
-        '  Optional Web     : web_search (off by default, tagged online_search)',
+        '  Online Web Tools : web_search (DuckDuckGo + Wikipedia fallback), fetch_webpage (SSRF-hardened), list_available_tools',
       ].join('\n');
     } else if (cmd === '/history') {
       if (simHistory.length === 0) {
@@ -287,7 +288,7 @@ export default function App() {
             </div>
             <div className="flex justify-between">
               <span>Unit Tests</span>
-              <span className="text-emerald-700">32 / 32 Passed</span>
+              <span className="text-emerald-700">58 / 58 Passed</span>
             </div>
           </div>
         </div>
@@ -322,7 +323,7 @@ export default function App() {
                   Local-First Personal AI Assistant for Windows
                 </h1>
                 <p className="text-sm lg:text-base text-slate-600 max-w-3xl leading-relaxed">
-                  Built on your existing <code className="text-xs bg-slate-100 px-1.5 py-0.5 rounded">JARVIS/</code> foundation with a lightweight dark desktop Web GUI (<code className="text-xs bg-slate-100 px-1.5 py-0.5 rounded">127.0.0.1:8765</code>), SQLite FTS5 conversational memory, three-level persistent permissions with a single-execution confirmation state machine, local Windows Spotify playback verification, and 26 guarded Windows &amp; MCP tools.
+                  Built on your existing <code className="text-xs bg-slate-100 px-1.5 py-0.5 rounded">JARVIS/</code> foundation with a lightweight dark desktop Web GUI (<code className="text-xs bg-slate-100 px-1.5 py-0.5 rounded">127.0.0.1:8765</code>), continuous multi-segment voice capture, sentence-level streaming Piper TTS, official Spotify Web API OAuth &amp; verified playback (with Windows fallback), real web search/fetch, and 30 guarded MCP tools.
                 </p>
               </section>
 
@@ -330,25 +331,25 @@ export default function App() {
               <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 <div className="bg-white border border-slate-200 rounded-lg p-5">
                   <div className="text-xs text-slate-500">Desktop Web GUI</div>
-                  <div className="mt-1.5 text-lg font-semibold text-slate-900">SSE + Permissions UI</div>
+                  <div className="mt-1.5 text-lg font-semibold text-slate-900">SSE + Spotify OAuth</div>
                   <div className="mt-1 text-xs text-slate-500">127.0.0.1:8765 · Zero Electron bloat</div>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-lg p-5">
-                  <div className="text-xs text-slate-500">Permission Engine</div>
-                  <div className="mt-1.5 text-lg font-semibold text-slate-900">3-Level SQLite Consent</div>
-                  <div className="mt-1 text-xs text-slate-500">Narrow scopes, revocation &amp; audit log</div>
+                  <div className="text-xs text-slate-500">Voice Pipeline</div>
+                  <div className="mt-1.5 text-lg font-semibold text-slate-900">Continuous + Streaming</div>
+                  <div className="mt-1 text-xs text-slate-500">Pause/Resume STT &amp; sentence Piper TTS</div>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-lg p-5">
-                  <div className="text-xs text-slate-500">Windows &amp; MCP Tools</div>
-                  <div className="mt-1.5 text-lg font-semibold text-slate-900">26 Guarded Tools</div>
-                  <div className="mt-1 text-xs text-slate-500">Spotify GSMTC verify &amp; path confinement</div>
+                  <div className="text-xs text-slate-500">Windows, Spotify &amp; Web</div>
+                  <div className="mt-1.5 text-lg font-semibold text-slate-900">30 Guarded Tools</div>
+                  <div className="mt-1 text-xs text-slate-500">Spotipy verified playback &amp; SSRF guards</div>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-lg p-5">
                   <div className="text-xs text-slate-500">Verification</div>
                   <div className="mt-1.5 text-lg font-semibold text-emerald-700 font-mono tabular-nums">
-                    32 / 32 Tests OK
+                    58 / 58 Tests OK
                   </div>
-                  <div className="mt-1 text-xs text-slate-500">Executed in Python 3.11.2</div>
+                  <div className="mt-1 text-xs text-slate-500">Executed in Python 3.11</div>
                 </div>
               </section>
 
@@ -649,27 +650,25 @@ python main.py --cli
 # Non-interactive startup diagnostics:
 python main.py --check
 
-# Run full test suite (32 tests):
+# Run full test suite (58 tests):
 python -m unittest discover -s tests -v`}
                   </pre>
                 </section>
 
                 <section className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
                   <h2 className="text-base font-semibold text-slate-900">
-                    2. Clone Reference Repositories & Push to GitHub
+                    2. Official Spotify Web API (Optional)
                   </h2>
                   <p className="text-sm text-slate-600">
-                    Clone OpenJarvis, Friday, Pipecat, and Piper safely into <code className="text-xs bg-slate-100 px-1.5 py-0.5 rounded">vendor/references/</code> (ignored by Git).
+                    Add <code className="text-xs bg-slate-100 px-1.5 py-0.5 rounded">http://127.0.0.1:8765/callback</code> in your Spotify Developer Dashboard, set credentials via environment variables, and connect inside Jarvis Settings.
                   </p>
                   <pre className="p-4 bg-slate-950 text-slate-100 rounded-md font-mono text-xs overflow-x-auto">
-{`powershell -ExecutionPolicy Bypass -File .\\scripts\\clone_references.ps1
+{`pip install spotipy
+setx SPOTIFY_CLIENT_ID "your_client_id"
+setx SPOTIFY_CLIENT_SECRET "your_client_secret"
 
-git init
-git add .
-git commit -m "Phase 1: Jarvis local-first core foundation"
-git branch -M main
-git remote add origin https://github.com/<user>/<repo>.git
-git push -u origin main`}
+# Optional: clone reference repositories locally
+powershell -ExecutionPolicy Bypass -File .\\scripts\\clone_references.ps1`}
                   </pre>
                 </section>
               </div>

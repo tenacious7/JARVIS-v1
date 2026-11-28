@@ -14,13 +14,34 @@
     abortController: null,
     processSort: "memory",
     statusPollTimer: null,
-    // Audio / Push-to-Talk state
-    recording: false,
+    // Continuous multi-segment voice recording state
+    voiceState: "idle", // idle | recording | paused | finalizing
+    voiceSessionId: null,
+    voiceSegmentIndex: 0,
+    voiceUploadedSegments: 0,
+    voiceUploadChain: Promise.resolve(),
+    voicePartialTranscript: "",
+    voiceFinalizing: false,
+    voiceElapsedMs: 0,
+    voiceRunStartTs: 0,
+    voiceTimerInterval: null,
+    voiceHasSpeechInBuffer: false,
+    voiceSilenceMs: 0,
+    voiceBufferDurationMs: 0,
     mediaStream: null,
     audioCtx: null,
     audioProcessor: null,
+    audioSource: null,
     pcmChunks: [],
+    // Streaming sentence-level TTS playback state
     currentAudio: null,
+    currentAudioUrl: null,
+    ttsRunId: 0,
+    ttsQueue: [],
+    ttsActiveControllers: [],
+    ttsPlaying: false,
+    ttsWarmupTriggered: false,
+    assistantStateTimer: null,
   };
 
   const el = {
@@ -47,10 +68,18 @@
     btnStopGen: document.getElementById("btn-stop-gen"),
     btnMic: document.getElementById("btn-mic"),
     btnInterruptSpeech: document.getElementById("btn-interrupt-speech"),
+    assistantStateBadge: document.getElementById("assistant-state-badge"),
     composerVoiceStatus: document.getElementById("composer-voice-status"),
     voiceBanner: document.getElementById("voice-banner"),
+    voiceDot: document.getElementById("voice-dot"),
     voiceBannerText: document.getElementById("voice-banner-text"),
-    btnStopVoiceBanner: document.getElementById("btn-stop-voice-banner"),
+    voiceTimer: document.getElementById("voice-timer"),
+    voiceVadFill: document.getElementById("voice-vad-fill"),
+    voiceSegmentCount: document.getElementById("voice-segment-count"),
+    voicePartialPreview: document.getElementById("voice-partial-preview"),
+    btnVoicePause: document.getElementById("btn-voice-pause"),
+    btnVoiceFinish: document.getElementById("btn-voice-finish"),
+    btnVoiceCancel: document.getElementById("btn-voice-cancel"),
     // Status panel
     btnRefreshStatus: document.getElementById("btn-refresh-status"),
     metricsGrid: document.getElementById("status-metrics-grid"),
@@ -82,6 +111,12 @@
     setInternetSearch: document.getElementById("set-internet-search"),
     setOpenBrowser: document.getElementById("set-open-browser"),
     memoryFactsList: document.getElementById("memory-facts-list"),
+    spotifyRedirectUri: document.getElementById("spotify-redirect-uri"),
+    spotifyStatusSummary: document.getElementById("spotify-status-summary"),
+    spotifyDevicesList: document.getElementById("spotify-devices-list"),
+    btnSpotifyConnect: document.getElementById("btn-spotify-connect"),
+    btnSpotifyDisconnect: document.getElementById("btn-spotify-disconnect"),
+    btnSpotifyRefreshDevices: document.getElementById("btn-spotify-refresh-devices"),
     permissionsTableBody: document.getElementById("permissions-table-body"),
     highRiskPoliciesList: document.getElementById("high-risk-policies-list"),
     btnClearPermissions: document.getElementById("btn-clear-permissions"),
@@ -661,15 +696,325 @@
     el.chatScroll.scrollTop = el.chatScroll.scrollHeight;
   }
 
+  function setAssistantState(mode, customLabel = null) {
+    if (!el.assistantStateBadge) return;
+    if (state.assistantStateTimer) {
+      clearTimeout(state.assistantStateTimer);
+      state.assistantStateTimer = null;
+    }
+    const labels = {
+      idle: "Idle",
+      listening: "Listening",
+      paused: "Paused",
+      transcribing: "Transcribing",
+      thinking: "Thinking",
+      running_tool: "Running Tool",
+      speaking: "Speaking",
+      completed: "Completed",
+    };
+    const key = mode || "idle";
+    if (key === "idle") {
+      el.assistantStateBadge.className = "assistant-state-badge hidden";
+      el.assistantStateBadge.textContent = "Idle";
+      return;
+    }
+    el.assistantStateBadge.className = `assistant-state-badge ${key}`;
+    el.assistantStateBadge.textContent = customLabel || labels[key] || key;
+    if (key === "completed") {
+      state.assistantStateTimer = setTimeout(() => {
+        if (!state.generating && !state.ttsPlaying && state.voiceState === "idle") {
+          setAssistantState("idle");
+        }
+      }, 2500);
+    }
+  }
+
   function setGeneratingUI(active) {
     state.generating = active;
     el.btnSend.disabled = active;
     el.btnStopGen.classList.toggle("hidden", !active);
+    if (active) {
+      setAssistantState("thinking");
+    }
+  }
+
+  function isAutoSpeakEnabled() {
+    return Boolean(
+      state.settings?.voice?.enabled &&
+      state.settings?.voice?.tts_enabled &&
+      state.settings?.voice?.auto_speak_responses
+    );
+  }
+
+  /* ============================================================
+     SENTENCE-LEVEL STREAMING TTS BUFFER & ORDERED AUDIO PLAYER
+     ============================================================ */
+
+  const TTS_ABBREVS = new Set([
+    "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc",
+    "e.g", "i.e", "no", "fig", "vol", "inc", "ltd", "corp", "approx",
+  ]);
+
+  function cleanTextForBrowserSpeech(text) {
+    let cleaned = String(text || "");
+    cleaned = cleaned.replace(/```[\s\S]*?```/g, " ");
+    cleaned = cleaned.replace(/`([^`]+)`/g, "$1");
+    cleaned = cleaned.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, "$1");
+    cleaned = cleaned.replace(/https?:\/\/\S+/g, "");
+    cleaned = cleaned.replace(/[*_#>~|]+/g, " ");
+    cleaned = cleaned.replace(/\s+/g, " ").trim();
+    return cleaned;
+  }
+
+  class SentenceStreamBuffer {
+    constructor(minChars = 16, maxChars = 280) {
+      this.minChars = minChars;
+      this.maxChars = maxChars;
+      this.buf = "";
+      this.inCodeFence = false;
+    }
+
+    feed(delta) {
+      if (!delta) return [];
+      this.buf += delta;
+      return this._drain(false);
+    }
+
+    flush() {
+      const emitted = this._drain(true);
+      const tail = cleanTextForBrowserSpeech(this.buf);
+      this.buf = "";
+      if (tail && /[A-Za-z0-9]/.test(tail)) {
+        emitted.push(tail);
+      }
+      return emitted;
+    }
+
+    _drain(force) {
+      const out = [];
+      // Skip fenced code blocks cleanly while streaming
+      while (this.buf.includes("```")) {
+        const idx = this.buf.indexOf("```");
+        if (!this.inCodeFence) {
+          const before = this.buf.slice(0, idx);
+          this.buf = this.buf.slice(idx + 3);
+          this.inCodeFence = true;
+          const cleaned = cleanTextForBrowserSpeech(before);
+          if (cleaned && /[A-Za-z0-9]/.test(cleaned)) out.push(cleaned);
+        } else {
+          this.buf = this.buf.slice(idx + 3);
+          this.inCodeFence = false;
+        }
+      }
+      if (this.inCodeFence) return out;
+
+      while (this.buf.length > 0) {
+        const splitIdx = this._findBoundary(this.buf);
+        if (splitIdx === -1) {
+          if (this.buf.length >= this.maxChars) {
+            let cut = this.buf.lastIndexOf(" ", this.maxChars);
+            if (cut < this.minChars) cut = this.maxChars;
+            const part = cleanTextForBrowserSpeech(this.buf.slice(0, cut));
+            this.buf = this.buf.slice(cut).trimStart();
+            if (part && /[A-Za-z0-9]/.test(part)) out.push(part);
+            continue;
+          }
+          break;
+        }
+        const candidate = cleanTextForBrowserSpeech(this.buf.slice(0, splitIdx));
+        this.buf = this.buf.slice(splitIdx).trimStart();
+        if (candidate && /[A-Za-z0-9]/.test(candidate)) {
+          out.push(candidate);
+        }
+      }
+      if (force) {
+        const tail = cleanTextForBrowserSpeech(this.buf);
+        this.buf = "";
+        if (tail && /[A-Za-z0-9]/.test(tail)) out.push(tail);
+      }
+      return out;
+    }
+
+    _findBoundary(text) {
+      const n = text.length;
+      for (let i = 0; i < n; i++) {
+        const ch = text[i];
+        if (ch === "\n" && i + 1 < n && text[i + 1] === "\n") {
+          if (i >= this.minChars) return i + 2;
+        }
+        if (ch === "." || ch === "!" || ch === "?") {
+          let end = i + 1;
+          while (end < n && ".!?\"')]}".includes(text[end])) end++;
+          const nextCh = end < n ? text[end] : "";
+          // Require trailing whitespace so decimals (3.14) and URLs don't split
+          if (!nextCh || !/\s/.test(nextCh)) continue;
+          if (ch === ".") {
+            if (i > 0 && /\d/.test(text[i - 1]) && i + 1 < n && /\d/.test(text[i + 1])) continue;
+            const tokenMatch = text.slice(0, i).match(/([A-Za-z.]+)$/);
+            if (tokenMatch && TTS_ABBREVS.has(tokenMatch[1].toLowerCase())) continue;
+          }
+          if (end >= this.minChars) return end;
+        }
+      }
+      return -1;
+    }
+  }
+
+  function createStreamingTtsController() {
+    stopBrowserAudio();
+    const runId = state.ttsRunId;
+    const sentenceBuf = new SentenceStreamBuffer();
+    const slots = [];
+    let nextSeqToPlay = 0;
+    let inFlightFetches = 0;
+    const MAX_PREFETCH = 2;
+    let streamFinished = false;
+    let playbackRunning = false;
+
+    const pumpFetches = () => {
+      if (runId !== state.ttsRunId) return;
+      for (const slot of slots) {
+        if (inFlightFetches >= MAX_PREFETCH) break;
+        if (slot.status !== "queued") continue;
+        slot.status = "fetching";
+        inFlightFetches += 1;
+        const controller = new AbortController();
+        slot.controller = controller;
+        state.ttsActiveControllers.push(controller);
+
+        fetch("/api/voice/speak", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: slot.text, play_locally: false }),
+          signal: controller.signal,
+        })
+          .then(async (resp) => {
+            if (runId !== state.ttsRunId) return;
+            if (!resp.ok) {
+              const err = await resp.json().catch(() => ({}));
+              slot.status = "error";
+              slot.error = err.error || "Piper TTS unavailable";
+              return;
+            }
+            const blob = await resp.blob();
+            if (runId !== state.ttsRunId) return;
+            slot.blobUrl = URL.createObjectURL(blob);
+            slot.status = "ready";
+          })
+          .catch((err) => {
+            if (err.name === "AbortError" || runId !== state.ttsRunId) {
+              slot.status = "aborted";
+            } else {
+              slot.status = "error";
+              slot.error = err.message;
+            }
+          })
+          .finally(() => {
+            inFlightFetches = Math.max(0, inFlightFetches - 1);
+            state.ttsActiveControllers = state.ttsActiveControllers.filter((c) => c !== controller);
+            if (runId === state.ttsRunId) {
+              pumpFetches();
+              pumpPlayback();
+            }
+          });
+      }
+    };
+
+    const pumpPlayback = () => {
+      if (runId !== state.ttsRunId || playbackRunning) return;
+      const slot = slots[nextSeqToPlay];
+      if (!slot) {
+        if (streamFinished) {
+          state.ttsPlaying = false;
+          el.btnInterruptSpeech.classList.add("hidden");
+          if (!state.generating && state.voiceState === "idle") {
+            setAssistantState("completed");
+          }
+        }
+        return;
+      }
+      if (slot.status === "queued" || slot.status === "fetching") {
+        return; // Wait for strict chronological order
+      }
+      if (slot.status === "error" || slot.status === "aborted") {
+        if (slot.error) {
+          el.composerVoiceStatus.textContent = slot.error;
+        }
+        nextSeqToPlay += 1;
+        pumpPlayback();
+        return;
+      }
+
+      playbackRunning = true;
+      state.ttsPlaying = true;
+      el.btnInterruptSpeech.classList.remove("hidden");
+      setAssistantState("speaking");
+
+      const audio = new Audio(slot.blobUrl);
+      state.currentAudio = audio;
+      state.currentAudioUrl = slot.blobUrl;
+
+      const finishSlot = () => {
+        if (slot.blobUrl) {
+          URL.revokeObjectURL(slot.blobUrl);
+          slot.blobUrl = null;
+        }
+        if (state.currentAudio === audio) {
+          state.currentAudio = null;
+          state.currentAudioUrl = null;
+        }
+        playbackRunning = false;
+        if (runId !== state.ttsRunId) return;
+        nextSeqToPlay += 1;
+        pumpFetches();
+        pumpPlayback();
+      };
+
+      audio.onended = finishSlot;
+      audio.onerror = finishSlot;
+      audio.play().catch(finishSlot);
+    };
+
+    const enqueueSentence = (sentence) => {
+      if (runId !== state.ttsRunId || !sentence) return;
+      slots.push({
+        seq: slots.length,
+        text: sentence,
+        status: "queued",
+        blobUrl: null,
+        controller: null,
+        error: null,
+      });
+      pumpFetches();
+    };
+
+    return {
+      feedDelta(delta) {
+        if (runId !== state.ttsRunId || !delta) return;
+        const sentences = sentenceBuf.feed(delta);
+        for (const s of sentences) enqueueSentence(s);
+      },
+      finish(fallbackFullText = "") {
+        if (runId !== state.ttsRunId) return;
+        const remaining = sentenceBuf.flush();
+        for (const s of remaining) enqueueSentence(s);
+        if (slots.length === 0 && fallbackFullText) {
+          const allSentences = sentenceBuf.feed(fallbackFullText).concat(sentenceBuf.flush());
+          for (const s of allSentences) enqueueSentence(s);
+        }
+        streamFinished = true;
+        pumpFetches();
+        pumpPlayback();
+      },
+    };
   }
 
   async function consumeSseStream(url, payload, assistantMsg) {
     state.abortController = new AbortController();
     setGeneratingUI(true);
+
+    const streamingTts = isAutoSpeakEnabled() ? createStreamingTtsController() : null;
+    let receivedAnyToken = false;
 
     try {
       const resp = await fetch(url, {
@@ -703,7 +1048,14 @@
 
           if (evt.type === "meta" && evt.session_id) {
             state.activeSessionId = evt.session_id;
+          } else if (evt.type === "status") {
+            if (evt.state === "running_tool") {
+              setAssistantState("running_tool", evt.detail || "Running Tool");
+            } else if (evt.state === "thinking") {
+              setAssistantState("thinking");
+            }
           } else if (evt.type === "tool") {
+            setAssistantState("running_tool", `Tool: ${evt.tool}`);
             assistantMsg.toolEvents = assistantMsg.toolEvents || [];
             assistantMsg.toolEvents.push(evt);
             renderMessages();
@@ -711,9 +1063,15 @@
             assistantMsg.confirmation = evt.confirmation;
             renderMessages();
           } else if (evt.type === "token") {
+            receivedAnyToken = true;
             assistantMsg.loading = false;
-            assistantMsg.content += evt.delta || "";
+            const delta = evt.delta || "";
+            assistantMsg.content += delta;
             renderMessages();
+            // Stream into sentence-level Piper TTS immediately before generation ends
+            if (streamingTts && delta) {
+              streamingTts.feedDelta(delta);
+            }
           } else if (evt.type === "error") {
             assistantMsg.loading = false;
             assistantMsg.content = `Error: ${evt.message}`;
@@ -732,6 +1090,8 @@
         assistantMsg.loading = false;
         assistantMsg.content = assistantMsg.content || `Error: ${err.message}`;
         renderMessages();
+      } else {
+        stopBrowserAudio();
       }
     } finally {
       assistantMsg.loading = false;
@@ -741,14 +1101,10 @@
       await loadConversations(el.searchInput.value.trim());
       updateChatTopbar();
 
-      // Optional auto-speak via Piper when explicitly enabled
-      if (
-        assistantMsg.content &&
-        state.settings?.voice?.enabled &&
-        state.settings?.voice?.tts_enabled &&
-        state.settings?.voice?.auto_speak_responses
-      ) {
-        speakTextViaPiper(assistantMsg.content);
+      if (streamingTts && assistantMsg.content) {
+        streamingTts.finish(receivedAnyToken ? "" : assistantMsg.content);
+      } else if (!state.ttsPlaying && state.voiceState === "idle") {
+        setAssistantState("completed");
       }
     }
   }
@@ -798,6 +1154,7 @@
 
   async function regenerateLastResponse() {
     if (state.generating || !state.activeSessionId) return;
+    stopBrowserAudio();
     if (state.messages.length > 0 && state.messages[state.messages.length - 1].role === "assistant") {
       state.messages.pop();
     }
@@ -820,53 +1177,56 @@
   }
 
   async function stopGeneration() {
+    stopBrowserAudio();
     if (state.abortController) {
       state.abortController.abort();
     }
     await fetch("/api/chat/stop", { method: "POST" }).catch(() => {});
     setGeneratingUI(false);
+    setAssistantState("idle");
   }
 
   /* ============================================================
-     LOCAL VOICE: PUSH-TO-TALK (16kHz PCM WAV) & PIPER TTS
+     LOCAL VOICE: CONTINUOUS MULTI-SEGMENT RECORDING & PIPER TTS
      ============================================================ */
 
   function stopBrowserAudio() {
+    state.ttsRunId += 1;
+    state.ttsPlaying = false;
+    for (const ctrl of state.ttsActiveControllers) {
+      try { ctrl.abort(); } catch (_) {}
+    }
+    state.ttsActiveControllers = [];
+
     if (state.currentAudio) {
-      state.currentAudio.pause();
-      state.currentAudio.currentTime = 0;
+      try {
+        state.currentAudio.pause();
+        state.currentAudio.currentTime = 0;
+      } catch (_) {}
       state.currentAudio = null;
     }
+    if (state.currentAudioUrl) {
+      URL.revokeObjectURL(state.currentAudioUrl);
+      state.currentAudioUrl = null;
+    }
     el.btnInterruptSpeech.classList.add("hidden");
+    if (!state.generating && state.voiceState === "idle") {
+      setAssistantState("idle");
+    }
     fetch("/api/voice/stop", { method: "POST" }).catch(() => {});
   }
 
   async function speakTextViaPiper(text) {
-    stopBrowserAudio();
-    try {
-      const resp = await fetch("/api/voice/speak", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, play_locally: false }),
-      });
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({}));
-        el.composerVoiceStatus.textContent = err.error || "Piper TTS not configured";
-        return;
-      }
-      const blob = await resp.blob();
-      const audioUrl = URL.createObjectURL(blob);
-      const audio = new Audio(audioUrl);
-      state.currentAudio = audio;
-      el.btnInterruptSpeech.classList.remove("hidden");
-      audio.onended = () => {
-        URL.revokeObjectURL(audioUrl);
-        state.currentAudio = null;
-        el.btnInterruptSpeech.classList.add("hidden");
-      };
-      await audio.play();
-    } catch (err) {
-      el.composerVoiceStatus.textContent = `TTS error: ${err.message}`;
+    if (!text) return;
+    const player = createStreamingTtsController();
+    player.finish(text);
+  }
+
+  function triggerTtsWarmupIfReady() {
+    if (state.ttsWarmupTriggered) return;
+    if (state.settings?.voice?.enabled && state.settings?.voice?.tts_enabled) {
+      state.ttsWarmupTriggered = true;
+      fetch("/api/voice/warmup", { method: "POST" }).catch(() => {});
     }
   }
 
@@ -879,7 +1239,6 @@
       merged.set(chunk, offset);
       offset += chunk.length;
     }
-    // Downsample linearly to 16 kHz mono for Whisper.cpp
     const ratio = inputSampleRate / targetRate;
     const newLen = Math.max(1, Math.floor(merged.length / ratio));
     const samples = new Int16Array(newLen);
@@ -912,83 +1271,397 @@
     return new Blob([buf], { type: "audio/wav" });
   }
 
-  async function togglePushToTalk() {
-    // Interrupt Jarvis immediately if speaking
+  function formatDurationClock(ms) {
+    const totalSec = Math.max(0, Math.floor(ms / 1000));
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  }
+
+  function updateVoiceTimerDisplay() {
+    let totalMs = state.voiceElapsedMs;
+    if (state.voiceState === "recording" && state.voiceRunStartTs > 0) {
+      totalMs += Date.now() - state.voiceRunStartTs;
+    }
+    if (el.voiceTimer) {
+      el.voiceTimer.textContent = formatDurationClock(totalMs);
+    }
+  }
+
+  function updateVoiceUI() {
+    const mode = state.voiceState;
+    el.btnMic.classList.toggle("recording", mode === "recording");
+    el.btnMic.classList.toggle("paused", mode === "paused");
+
+    if (mode === "idle") {
+      el.voiceBanner.classList.add("hidden");
+      el.voiceBanner.classList.remove("paused");
+      el.voicePartialPreview.classList.add("hidden");
+      el.voicePartialPreview.textContent = "";
+      if (el.voiceVadFill) el.voiceVadFill.style.width = "0%";
+      el.btnVoicePause.disabled = false;
+      el.btnVoiceFinish.disabled = false;
+      el.btnVoiceCancel.disabled = false;
+      return;
+    }
+
+    el.voiceBanner.classList.remove("hidden");
+    el.voiceBanner.classList.toggle("paused", mode === "paused");
+    el.voiceDot.className = "voice-dot" + (mode === "paused" ? " paused" : mode === "finalizing" ? " transcribing" : "");
+
+    if (mode === "recording") {
+      el.voiceBannerText.textContent = "Listening — pause anytime, click Finish & Send when ready";
+      el.btnVoicePause.textContent = "Pause";
+      el.btnVoicePause.disabled = false;
+      el.btnVoiceFinish.disabled = false;
+      el.btnVoiceCancel.disabled = false;
+      setAssistantState("listening");
+    } else if (mode === "paused") {
+      el.voiceBannerText.textContent = "Paused — captured speech preserved. Resume or Finish & Send";
+      el.btnVoicePause.textContent = "Resume";
+      el.btnVoicePause.disabled = false;
+      el.btnVoiceFinish.disabled = false;
+      el.btnVoiceCancel.disabled = false;
+      if (el.voiceVadFill) el.voiceVadFill.style.width = "0%";
+      setAssistantState("paused");
+    } else if (mode === "finalizing") {
+      el.voiceBannerText.textContent = "Transcribing & combining recorded segments...";
+      el.btnVoicePause.disabled = true;
+      el.btnVoiceFinish.disabled = true;
+      el.btnVoiceCancel.disabled = true;
+      if (el.voiceVadFill) el.voiceVadFill.style.width = "0%";
+      setAssistantState("transcribing");
+    }
+
+    const segCount = state.voiceUploadedSegments;
+    el.voiceSegmentCount.textContent = `${segCount} ${segCount === 1 ? "segment" : "segments"}`;
+    if (state.voicePartialTranscript) {
+      el.voicePartialPreview.textContent = state.voicePartialTranscript;
+      el.voicePartialPreview.classList.remove("hidden");
+    }
+    updateVoiceTimerDisplay();
+  }
+
+  async function releaseMicrophoneResources() {
+    if (state.voiceTimerInterval) {
+      clearInterval(state.voiceTimerInterval);
+      state.voiceTimerInterval = null;
+    }
+    try {
+      if (state.audioProcessor) {
+        state.audioProcessor.onaudioprocess = null;
+        state.audioProcessor.disconnect();
+      }
+      if (state.audioSource) {
+        state.audioSource.disconnect();
+      }
+    } catch (_) {}
+    state.audioProcessor = null;
+    state.audioSource = null;
+
+    if (state.audioCtx) {
+      await state.audioCtx.close().catch(() => {});
+      state.audioCtx = null;
+    }
+    if (state.mediaStream) {
+      state.mediaStream.getTracks().forEach((t) => {
+        t.onended = null;
+        t.stop();
+      });
+      state.mediaStream = null;
+    }
+  }
+
+  async function acquireMicrophonePipeline() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error("Browser microphone access is unavailable.");
+    }
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    });
+    const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
+    const ctx = new AudioContextCtor();
+    const src = ctx.createMediaStreamSource(stream);
+    const proc = ctx.createScriptProcessor(4096, 1, 1);
+
+    // Handle unexpected microphone disconnect gracefully without discarding prior segments
+    stream.getAudioTracks().forEach((track) => {
+      track.onended = () => {
+        if (state.voiceState === "recording") {
+          el.composerVoiceStatus.textContent = "Microphone disconnected — recording paused with captured segments preserved.";
+          pauseVoiceSession();
+        }
+      };
+    });
+
+    const VAD_RMS_THRESHOLD = 0.014;
+    const SILENCE_SPLIT_MS = 1150;
+    const MAX_CHUNK_MS = 15000;
+
+    proc.onaudioprocess = (ev) => {
+      if (state.voiceState !== "recording") return;
+      const ch = ev.inputBuffer.getChannelData(0);
+      const copy = new Float32Array(ch);
+      state.pcmChunks.push(copy);
+
+      const frameMs = (copy.length / ctx.sampleRate) * 1000;
+      state.voiceBufferDurationMs += frameMs;
+
+      // Compute RMS for live VAD energy meter and speech boundary segmentation
+      let sumSq = 0;
+      for (let i = 0; i < copy.length; i++) {
+        sumSq += copy[i] * copy[i];
+      }
+      const rms = Math.sqrt(sumSq / Math.max(1, copy.length));
+      const meterPct = Math.min(100, Math.round(rms * 420));
+      if (el.voiceVadFill) el.voiceVadFill.style.width = `${meterPct}%`;
+
+      if (rms >= VAD_RMS_THRESHOLD) {
+        state.voiceHasSpeechInBuffer = true;
+        state.voiceSilenceMs = 0;
+      } else {
+        state.voiceSilenceMs += frameMs;
+      }
+
+      // Flush incremental segment on natural silence pause or max segment length — NEVER auto-submit!
+      if (
+        (state.voiceHasSpeechInBuffer && state.voiceSilenceMs >= SILENCE_SPLIT_MS && state.voiceBufferDurationMs >= 350) ||
+        state.voiceBufferDurationMs >= MAX_CHUNK_MS
+      ) {
+        flushBufferedAudioSegment(false);
+      }
+    };
+
+    src.connect(proc);
+    proc.connect(ctx.destination);
+
+    state.mediaStream = stream;
+    state.audioCtx = ctx;
+    state.audioSource = src;
+    state.audioProcessor = proc;
+  }
+
+  function flushBufferedAudioSegment(includeEvenIfQuiet = false) {
+    if (!state.voiceSessionId || state.pcmChunks.length === 0) return;
+    if (!includeEvenIfQuiet && !state.voiceHasSpeechInBuffer && state.voiceBufferDurationMs < 250) {
+      state.pcmChunks = [];
+      state.voiceBufferDurationMs = 0;
+      state.voiceSilenceMs = 0;
+      return;
+    }
+
+    const chunksToSend = state.pcmChunks;
+    const sampleRate = state.audioCtx ? state.audioCtx.sampleRate : 16000;
+    state.pcmChunks = [];
+    state.voiceHasSpeechInBuffer = false;
+    state.voiceSilenceMs = 0;
+    state.voiceBufferDurationMs = 0;
+
+    const wavBlob = encodePcmToWav(chunksToSend, sampleRate);
+    const segIdx = state.voiceSegmentIndex;
+    state.voiceSegmentIndex += 1;
+    const sessionId = state.voiceSessionId;
+
+    // Chain uploads sequentially so segment chronological order is strictly preserved
+    state.voiceUploadChain = state.voiceUploadChain
+      .then(async () => {
+        if (state.voiceSessionId !== sessionId) return;
+        const resp = await fetch(`/api/voice/session/${encodeURIComponent(sessionId)}/segment`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "audio/wav",
+            "X-Segment-Index": String(segIdx),
+          },
+          body: wavBlob,
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok && data.ok && state.voiceSessionId === sessionId) {
+          state.voiceUploadedSegments = data.segment_count ?? state.voiceUploadedSegments + 1;
+          if (data.partial_transcript) {
+            state.voicePartialTranscript = data.partial_transcript;
+          }
+          updateVoiceUI();
+        }
+      })
+      .catch((err) => {
+        el.composerVoiceStatus.textContent = `Segment upload warning: ${err.message}`;
+      });
+  }
+
+  async function startVoiceSession() {
+    if (state.voiceState !== "idle" || state.voiceFinalizing) return;
     stopBrowserAudio();
 
-    if (state.recording) {
-      await stopRecordingAndTranscribe();
-      return;
-    }
-
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      el.composerVoiceStatus.textContent = "Browser microphone access is unavailable.";
-      return;
-    }
-
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
-      const ctx = new AudioContextCtor();
-      const src = ctx.createMediaStreamSource(stream);
-      const proc = ctx.createScriptProcessor(4096, 1, 1);
+      const startRes = await apiJson("/api/voice/session/start", { method: "POST" });
+      if (!startRes.ok || !startRes.session_id) {
+        throw new Error(startRes.error || "Could not start voice recording session.");
+      }
 
+      state.voiceSessionId = startRes.session_id;
+      state.voiceSegmentIndex = 0;
+      state.voiceUploadedSegments = 0;
+      state.voiceUploadChain = Promise.resolve();
+      state.voicePartialTranscript = "";
+      state.voiceElapsedMs = 0;
+      state.voiceRunStartTs = Date.now();
       state.pcmChunks = [];
-      proc.onaudioprocess = (ev) => {
-        if (!state.recording) return;
-        const ch = ev.inputBuffer.getChannelData(0);
-        state.pcmChunks.push(new Float32Array(ch));
-      };
-      src.connect(proc);
-      proc.connect(ctx.destination);
+      state.voiceHasSpeechInBuffer = false;
+      state.voiceSilenceMs = 0;
+      state.voiceBufferDurationMs = 0;
 
-      state.mediaStream = stream;
-      state.audioCtx = ctx;
-      state.audioProcessor = proc;
-      state.recording = true;
-
-      el.btnMic.classList.add("recording");
-      el.voiceBanner.classList.remove("hidden");
-      el.voiceBannerText.textContent = "Listening (Push-to-Talk)... Click Stop or Microphone when finished.";
+      await acquireMicrophonePipeline();
+      state.voiceState = "recording";
+      state.voiceTimerInterval = window.setInterval(updateVoiceTimerDisplay, 250);
+      updateVoiceUI();
     } catch (err) {
+      await releaseMicrophoneResources();
+      if (state.voiceSessionId) {
+        fetch(`/api/voice/session/${encodeURIComponent(state.voiceSessionId)}/cancel`, { method: "POST" }).catch(() => {});
+      }
+      state.voiceSessionId = null;
+      state.voiceState = "idle";
+      updateVoiceUI();
+      setAssistantState("idle");
       el.composerVoiceStatus.textContent = `Microphone error: ${err.message}`;
     }
   }
 
-  async function stopRecordingAndTranscribe() {
-    state.recording = false;
-    el.btnMic.classList.remove("recording");
-    el.voiceBannerText.textContent = "Transcribing locally with Whisper.cpp...";
+  async function pauseVoiceSession() {
+    if (state.voiceState !== "recording" || !state.voiceSessionId) return;
+    if (state.voiceRunStartTs > 0) {
+      state.voiceElapsedMs += Date.now() - state.voiceRunStartTs;
+      state.voiceRunStartTs = 0;
+    }
+    state.voiceState = "paused";
+    // Flush speech captured so far chronologically — NEVER submits on pause!
+    flushBufferedAudioSegment(true);
+    updateVoiceUI();
 
-    const sampleRate = state.audioCtx ? state.audioCtx.sampleRate : 16000;
-    if (state.audioProcessor) state.audioProcessor.disconnect();
-    if (state.audioCtx) await state.audioCtx.close().catch(() => {});
-    if (state.mediaStream) state.mediaStream.getTracks().forEach((t) => t.stop());
+    fetch(`/api/voice/session/${encodeURIComponent(state.voiceSessionId)}/pause`, {
+      method: "POST",
+    }).catch(() => {});
+  }
 
-    const wavBlob = encodePcmToWav(state.pcmChunks, sampleRate);
-    state.pcmChunks = [];
+  async function resumeVoiceSession() {
+    if (state.voiceState !== "paused" || !state.voiceSessionId) return;
+    stopBrowserAudio();
 
     try {
-      const resp = await fetch("/api/voice/transcribe", {
+      // Re-acquire mic if track ended while paused
+      const hasLiveTrack =
+        state.mediaStream &&
+        state.mediaStream.getAudioTracks().some((t) => t.readyState === "live");
+      if (!hasLiveTrack || !state.audioCtx) {
+        await releaseMicrophoneResources();
+        await acquireMicrophonePipeline();
+      } else if (state.audioCtx.state === "suspended") {
+        await state.audioCtx.resume();
+      }
+
+      await fetch(`/api/voice/session/${encodeURIComponent(state.voiceSessionId)}/resume`, {
         method: "POST",
-        headers: { "Content-Type": "audio/wav" },
-        body: wavBlob,
+      });
+
+      state.voiceRunStartTs = Date.now();
+      state.voiceState = "recording";
+      if (!state.voiceTimerInterval) {
+        state.voiceTimerInterval = window.setInterval(updateVoiceTimerDisplay, 250);
+      }
+      updateVoiceUI();
+    } catch (err) {
+      el.composerVoiceStatus.textContent = `Could not resume microphone: ${err.message}`;
+    }
+  }
+
+  async function finishVoiceSession() {
+    if (state.voiceFinalizing || !state.voiceSessionId) return;
+    if (state.voiceState !== "recording" && state.voiceState !== "paused") return;
+
+    state.voiceFinalizing = true;
+    const sessionId = state.voiceSessionId;
+    if (state.voiceState === "recording" && state.voiceRunStartTs > 0) {
+      state.voiceElapsedMs += Date.now() - state.voiceRunStartTs;
+      state.voiceRunStartTs = 0;
+    }
+
+    // Flush any remaining audio captured since the last segment boundary
+    flushBufferedAudioSegment(true);
+    state.voiceState = "finalizing";
+    updateVoiceUI();
+
+    await releaseMicrophoneResources();
+
+    try {
+      // Wait for all chronologically queued segment uploads to finish before finalizing
+      await state.voiceUploadChain;
+
+      const resp = await fetch(`/api/voice/session/${encodeURIComponent(sessionId)}/finalize`, {
+        method: "POST",
       });
       const data = await resp.json().catch(() => ({}));
+
+      state.voiceSessionId = null;
+      state.voiceState = "idle";
+      state.voiceFinalizing = false;
+      updateVoiceUI();
+
       if (!resp.ok || !data.ok) {
-        el.composerVoiceStatus.textContent = data.error || "Whisper.cpp STT is not configured.";
-      } else if (data.text) {
-        el.chatInput.value = data.text;
-        autoResizeTextarea();
-        el.chatInput.focus();
-        el.composerVoiceStatus.textContent = "Recognized locally via Whisper.cpp";
-      } else {
-        el.composerVoiceStatus.textContent = "No speech detected in recording.";
+        setAssistantState("idle");
+        el.composerVoiceStatus.textContent = data.error || "Could not transcribe voice recording.";
+        return;
       }
+
+      const finalTranscript = String(data.text || data.final_transcript || "").trim();
+      if (!finalTranscript) {
+        setAssistantState("idle");
+        el.composerVoiceStatus.textContent = "No speech detected in recording.";
+        return;
+      }
+
+      el.composerVoiceStatus.textContent = `Recognized locally (${data.segment_count || 1} segment${data.segment_count === 1 ? "" : "s"})`;
+      // Submit the single complete merged transcript once
+      await sendMessage(finalTranscript);
     } catch (err) {
+      state.voiceSessionId = null;
+      state.voiceState = "idle";
+      state.voiceFinalizing = false;
+      updateVoiceUI();
+      setAssistantState("idle");
       el.composerVoiceStatus.textContent = `Transcription failed: ${err.message}`;
-    } finally {
-      el.voiceBanner.classList.add("hidden");
+    }
+  }
+
+  async function cancelVoiceSession() {
+    const sessionId = state.voiceSessionId;
+    state.voiceSessionId = null;
+    state.voiceState = "idle";
+    state.voiceFinalizing = false;
+    state.pcmChunks = [];
+    state.voicePartialTranscript = "";
+    state.voiceUploadedSegments = 0;
+    await releaseMicrophoneResources();
+    updateVoiceUI();
+    setAssistantState("idle");
+
+    if (sessionId) {
+      fetch(`/api/voice/session/${encodeURIComponent(sessionId)}/cancel`, {
+        method: "POST",
+      }).catch(() => {});
+    }
+  }
+
+  async function togglePushToTalk() {
+    if (state.voiceState === "idle") {
+      await startVoiceSession();
+    } else if (state.voiceState === "recording") {
+      await pauseVoiceSession();
+    } else if (state.voiceState === "paused") {
+      await resumeVoiceSession();
     }
   }
 
@@ -1171,11 +1844,12 @@
      ============================================================ */
 
   async function loadSettingsView() {
-    const [settingsData, statusData, memoryData, permData] = await Promise.all([
+    const [settingsData, statusData, memoryData, permData, spotifyData] = await Promise.all([
       apiJson("/api/settings"),
       apiJson("/api/status"),
       apiJson("/api/memory"),
       apiJson("/api/permissions"),
+      apiJson("/api/spotify/status").catch(() => null),
     ]);
     state.settings = settingsData.settings;
     state.status = statusData;
@@ -1224,7 +1898,108 @@
     el.setOpenBrowser.checked = Boolean(s.startup?.open_browser_on_launch ?? true);
 
     renderMemoryFacts(memoryData.facts || []);
+    renderSpotifyIntegration(spotifyData || statusData.spotify || null);
     renderPermissionsManager(permData);
+  }
+
+  function renderSpotifyIntegration(sp) {
+    if (!el.spotifyStatusSummary) return;
+    if (!sp) {
+      el.spotifyStatusSummary.textContent = "Spotify status unavailable.";
+      el.spotifyDevicesList.innerHTML = "";
+      return;
+    }
+    if (el.spotifyRedirectUri && sp.redirect_uri) {
+      el.spotifyRedirectUri.textContent = sp.redirect_uri;
+    }
+
+    const connected = Boolean(sp.connected);
+    const readyToConnect = Boolean(sp.spotipy_installed && sp.credentials_configured);
+
+    el.btnSpotifyConnect.textContent = connected ? "Reconnect Spotify" : "Connect Spotify";
+    el.btnSpotifyConnect.disabled = !readyToConnect;
+    el.btnSpotifyDisconnect.classList.toggle("hidden", !connected);
+    el.btnSpotifyRefreshDevices.disabled = !connected;
+
+    const statusLine = sp.detail || (connected ? "Connected to Spotify Web API." : "Not connected.");
+    el.spotifyStatusSummary.textContent = statusLine;
+
+    const devices = Array.isArray(sp.devices) ? sp.devices : [];
+    if (!connected) {
+      el.spotifyDevicesList.innerHTML =
+        `<div class="policy-item">` +
+        `<div class="policy-item-top"><span>Connection Status</span><span class="risk-tag low">Offline</span></div>` +
+        `<div class="policy-item-desc">${escapeHtml(statusLine)} Local Windows media fallback remains available automatically.</div>` +
+        `</div>`;
+      return;
+    }
+
+    if (devices.length === 0) {
+      el.spotifyDevicesList.innerHTML =
+        `<div class="policy-item">` +
+        `<div class="policy-item-top"><span>Spotify Connect Devices</span><span class="risk-tag medium">None Active</span></div>` +
+        `<div class="policy-item-desc">Open Spotify on your PC, phone, or speaker and click Refresh Devices.</div>` +
+        `</div>`;
+      return;
+    }
+
+    el.spotifyDevicesList.innerHTML = devices
+      .map((d) => {
+        const activeTag = d.is_active
+          ? '<span class="risk-tag low">Active</span>'
+          : '<span class="risk-tag medium">Idle</span>';
+        const volStr = d.volume_percent !== null && d.volume_percent !== undefined ? ` · Volume ${d.volume_percent}%` : "";
+        return (
+          `<div class="policy-item">` +
+          `<div class="policy-item-top"><span>${escapeHtml(d.name || "Unknown Device")} (${escapeHtml(d.type || "Device")})</span>${activeTag}</div>` +
+          `<div class="policy-item-desc mono">${escapeHtml(d.id || "")}${escapeHtml(volStr)}</div>` +
+          `</div>`
+        );
+      })
+      .join("");
+  }
+
+  async function refreshSpotifyStatus() {
+    try {
+      const sp = await apiJson("/api/spotify/status");
+      renderSpotifyIntegration(sp);
+    } catch (err) {
+      showSettingsNotice(`Could not refresh Spotify status: ${err.message}`);
+    }
+  }
+
+  async function connectSpotify() {
+    try {
+      const data = await apiJson("/api/spotify/auth-url");
+      if (!data.ok || !data.url) {
+        showSettingsNotice(data.error || "Spotify OAuth is not configured yet.");
+        return;
+      }
+      const popup = window.open(data.url, "jarvis_spotify_oauth", "width=520,height=720");
+      if (!popup) {
+        showSettingsNotice("Popup was blocked by the browser. Allow popups for 127.0.0.1 and try again.");
+      }
+    } catch (err) {
+      showSettingsNotice(`Spotify sign-in could not start: ${err.message}`);
+    }
+  }
+
+  async function disconnectSpotify() {
+    const res = await openModal({
+      title: "Disconnect Spotify?",
+      body: "This removes JARVIS's local Spotify OAuth token cache. Local Windows media controls will still work as fallback.",
+      confirmLabel: "Disconnect",
+      danger: true,
+    });
+    if (!res.confirmed) return;
+    try {
+      const out = await apiJson("/api/spotify/disconnect", { method: "POST" });
+      renderSpotifyIntegration(out.status);
+      showSettingsNotice("Disconnected from Spotify and removed local token cache.");
+      await refreshSystemStatus();
+    } catch (err) {
+      showSettingsNotice(`Failed to disconnect Spotify: ${err.message}`);
+    }
   }
 
   function formatDateShort(iso) {
@@ -1378,6 +2153,8 @@
         showSettingsNotice("Settings saved locally.");
       }
 
+      state.ttsWarmupTriggered = false;
+      triggerTtsWarmupIfReady();
       await refreshSystemStatus();
     } catch (err) {
       showSettingsNotice(`Failed to save settings: ${err.message}`);
@@ -1444,7 +2221,12 @@
     el.btnSend.onclick = () => sendMessage();
     el.btnStopGen.onclick = () => stopGeneration();
     el.btnMic.onclick = () => togglePushToTalk();
-    el.btnStopVoiceBanner.onclick = () => togglePushToTalk();
+    el.btnVoicePause.onclick = () => {
+      if (state.voiceState === "recording") pauseVoiceSession();
+      else if (state.voiceState === "paused") resumeVoiceSession();
+    };
+    el.btnVoiceFinish.onclick = () => finishVoiceSession();
+    el.btnVoiceCancel.onclick = () => cancelVoiceSession();
     el.btnInterruptSpeech.onclick = () => stopBrowserAudio();
 
     // Code block copy button delegation
@@ -1487,6 +2269,28 @@
       await loadSettingsView();
       showSettingsNotice("Refreshed locally installed Ollama models.");
     };
+    if (el.btnSpotifyConnect) {
+      el.btnSpotifyConnect.onclick = () => connectSpotify();
+    }
+    if (el.btnSpotifyDisconnect) {
+      el.btnSpotifyDisconnect.onclick = () => disconnectSpotify();
+    }
+    if (el.btnSpotifyRefreshDevices) {
+      el.btnSpotifyRefreshDevices.onclick = async () => {
+        await refreshSpotifyStatus();
+        showSettingsNotice("Refreshed Spotify Connect devices.");
+      };
+    }
+
+    // Receive Spotify OAuth callback completion from popup (strictly same localhost origin)
+    window.addEventListener("message", async (ev) => {
+      if (ev.origin !== window.location.origin) return;
+      if (!ev.data || ev.data.type !== "SPOTIFY_OAUTH_RESULT") return;
+      showSettingsNotice(ev.data.message || (ev.data.ok ? "Spotify connected." : "Spotify connection failed."));
+      await refreshSpotifyStatus();
+      await refreshSystemStatus();
+    });
+
     el.btnClearPermissions.onclick = async () => {
       const res = await openModal({
         title: "Clear all remembered permissions?",
@@ -1515,6 +2319,7 @@
         loadConversations(),
       ]);
       state.settings = settingsRes.settings;
+      triggerTtsWarmupIfReady();
 
       if (state.activeSessionId) {
         await selectConversation(state.activeSessionId);

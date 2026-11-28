@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from agents.desktop.spotify_controller import SpotifyController
+from agents.desktop.spotify_web_api import SpotifyWebAPIClient
 from ai.llm_client import BaseLLMProvider, LLMClient, LLMProviderError
 from ai.model_manager import ModelManager
 from ai.ollama_provider import OllamaProvider
@@ -86,6 +87,7 @@ class JarvisOrchestrator:
         project_root: Path | str,
         llm_provider: BaseLLMProvider | None = None,
         spotify_controller: SpotifyController | None = None,
+        spotify_web_api: SpotifyWebAPIClient | None = None,
         confirmation_ttl_seconds: float = 300.0,
     ) -> None:
         self.project_root = Path(project_root).resolve()
@@ -154,6 +156,10 @@ class JarvisOrchestrator:
         )
         self.validator = ActionValidator(max_arg_length=self.permissions.max_argument_length)
         workspace_dir = self.config_loader.resolve_path("data/workspace")
+        self.spotify_web_api = spotify_web_api or SpotifyWebAPIClient(
+            data_dir=self.project_root / "data",
+        )
+        effective_spotify = spotify_controller or SpotifyController(web_api=self.spotify_web_api)
         self.mcp = MCPManager(
             permission_manager=self.permissions,
             action_validator=self.validator,
@@ -162,7 +168,7 @@ class JarvisOrchestrator:
             internet_search_enabled=bool(
                 self.user_settings.get("tools", {}).get("internet_search_enabled", True)
             ),
-            spotify_controller=spotify_controller,
+            spotify_controller=effective_spotify,
             favourite_playlist_provider=self._get_saved_favourite_playlist,
             logger=self.logger,
         )
@@ -374,6 +380,7 @@ class JarvisOrchestrator:
             "system": sys_diag,
             "voice": self.voice.detailed_report(),
             "mcp": self.mcp.status_summary(),
+            "spotify": self.spotify_web_api.get_status(include_devices=False),
             "memory": {
                 "database_path": str(self.database.db_path),
                 "fts5_enabled": self.database.fts5_enabled,
@@ -918,6 +925,7 @@ class JarvisOrchestrator:
             if store_user_message:
                 self.memory.add_message(session.id, "user", intent.raw_text)
 
+            yield {"type": "status", "state": "thinking", "detail": "Thinking locally..."}
             built = self._build_grounded_context(
                 session_id=session.id,
                 user_text=intent.raw_text,
@@ -928,7 +936,7 @@ class JarvisOrchestrator:
             seen_calls: set[str] = set()
             for _step in range(_MAX_TOOL_LOOP_STEPS):
                 step_buffer: list[str] = []
-                # Buffer first 24 chars to detect if the model is emitting a <tool_call> block
+                # Buffer first 14 chars to detect if the model is emitting a <tool_call> block
                 detected_tool_prefix = False
                 streamed_live = False
 
@@ -959,60 +967,85 @@ class JarvisOrchestrator:
                     accumulated = full_step_text or "(Generation stopped.)"
                     break
 
-                parsed_call = self._parse_tool_call(full_step_text)
-                if parsed_call is None:
+                parsed_calls = self._parse_tool_calls(full_step_text)
+                if not parsed_calls:
                     if not streamed_live and full_step_text:
                         yield {"type": "token", "delta": full_step_text}
                     accumulated = full_step_text or "(The local model returned an empty response.)"
                     break
 
-                # Execute validated tool call safely
-                tool_name, tool_args = parsed_call
-                call_sig = f"{tool_name}:{json.dumps(tool_args, sort_keys=True)}"
-                if call_sig in seen_calls:
+                # Loop guard across one or more tool calls emitted in this step
+                step_calls: list[tuple[str, dict[str, Any]]] = []
+                loop_hit = False
+                for tool_name, tool_args in parsed_calls:
+                    call_sig = f"{tool_name}:{json.dumps(tool_args, sort_keys=True)}"
+                    if call_sig in seen_calls:
+                        loop_hit = True
+                        break
+                    seen_calls.add(call_sig)
+                    step_calls.append((tool_name, tool_args))
+
+                if loop_hit or not step_calls:
                     accumulated = "Stopped repeating the same tool call to avoid an infinite loop."
                     yield {"type": "token", "delta": accumulated}
                     break
-                seen_calls.add(call_sig)
 
-                tool_res = self.mcp.execute_tool(tool_name, tool_args, user_confirmed=False)
-                if tool_res.requires_confirmation:
-                    pending = self.create_pending_confirmation(
-                        session_id=session.id,
-                        tool_name=tool_name,
-                        arguments=tool_args,
-                        originating_request=intent.raw_text,
-                    )
-                    confirm_msg = self._build_confirmation_prompt_text(pending)
-                    yield {
-                        "type": "confirmation",
-                        "confirmation": pending.to_public_dict(),
+                tool_names_label = ", ".join(name for name, _ in step_calls)
+                yield {"type": "status", "state": "running_tool", "detail": f"Running {tool_names_label}..."}
+
+                # Execute independent read-only calls concurrently via execute_batch; guarded calls run safely in order
+                batch_results = self.mcp.execute_batch(step_calls, user_confirmed=False)
+
+                confirmation_triggered = False
+                result_blocks: list[str] = []
+                for (tool_name, tool_args), tool_res in zip(step_calls, batch_results):
+                    if tool_res.requires_confirmation:
+                        pending = self.create_pending_confirmation(
+                            session_id=session.id,
+                            tool_name=tool_name,
+                            arguments=tool_args,
+                            originating_request=intent.raw_text,
+                        )
+                        confirm_msg = self._build_confirmation_prompt_text(pending)
+                        yield {
+                            "type": "confirmation",
+                            "confirmation": pending.to_public_dict(),
+                        }
+                        yield {"type": "token", "delta": confirm_msg}
+                        accumulated = confirm_msg
+                        confirmation_triggered = True
+                        break
+
+                    self._record_tool_in_task_context(session.id, tool_name, tool_args, tool_res)
+                    event_entry = {
+                        "tool": tool_name,
+                        "arguments": tool_args,
+                        "success": tool_res.success,
+                        "duration_ms": tool_res.duration_ms,
+                        "cached": tool_res.cached,
                     }
-                    yield {"type": "token", "delta": confirm_msg}
-                    accumulated = confirm_msg
+                    tool_events.append(event_entry)
+                    yield {"type": "tool", **event_entry}
+
+                    tool_payload = (
+                        tool_res.output if tool_res.success else {"error": tool_res.error}
+                    )
+                    result_blocks.append(
+                        f"TOOL RESULT for '{tool_name}' (success={tool_res.success}):\n"
+                        f"{json.dumps(tool_payload, ensure_ascii=False)}"
+                    )
+
+                if confirmation_triggered:
                     break
 
-                self._record_tool_in_task_context(session.id, tool_name, tool_args, tool_res)
-                event_entry = {
-                    "tool": tool_name,
-                    "arguments": tool_args,
-                    "success": tool_res.success,
-                    "duration_ms": tool_res.duration_ms,
-                }
-                tool_events.append(event_entry)
-                yield {"type": "tool", **event_entry}
-
+                yield {"type": "status", "state": "thinking", "detail": "Synthesizing verified results..."}
                 messages.append({"role": "assistant", "content": full_step_text})
-                tool_payload = (
-                    tool_res.output if tool_res.success else {"error": tool_res.error}
-                )
                 messages.append(
                     {
                         "role": "user",
                         "content": (
-                            f"TOOL RESULT for '{tool_name}' (success={tool_res.success}):\n"
-                            f"{json.dumps(tool_payload, ensure_ascii=False)}\n"
-                            "Now answer the user accurately using ONLY verified values from this tool result."
+                            "\n\n".join(result_blocks)
+                            + "\nNow answer the user accurately using ONLY verified values and sources from the tool result(s) above. Do not invent URLs or facts."
                         ),
                     }
                 )
@@ -1109,59 +1142,68 @@ class JarvisOrchestrator:
             chat_resp = self.model_manager.chat(messages=messages)
             last_model = chat_resp.model
             reply_text = chat_resp.content or "(The local model returned an empty response.)"
-            parsed_call = self._parse_tool_call(reply_text)
-            if parsed_call is None:
+            parsed_calls = self._parse_tool_calls(reply_text)
+            if not parsed_calls:
                 elapsed = round((time.perf_counter() - started) * 1000.0, 2)
                 return reply_text, last_model, elapsed, tool_events, None
 
-            tool_name, tool_args = parsed_call
-            sig = f"{tool_name}:{json.dumps(tool_args, sort_keys=True)}"
-            if sig in seen_calls:
-                elapsed = round((time.perf_counter() - started) * 1000.0, 2)
-                return (
-                    "Stopped repeating the same tool call to prevent a loop.",
-                    last_model,
-                    elapsed,
-                    tool_events,
-                    None,
-                )
-            seen_calls.add(sig)
+            step_calls: list[tuple[str, dict[str, Any]]] = []
+            for tool_name, tool_args in parsed_calls:
+                sig = f"{tool_name}:{json.dumps(tool_args, sort_keys=True)}"
+                if sig in seen_calls:
+                    elapsed = round((time.perf_counter() - started) * 1000.0, 2)
+                    return (
+                        "Stopped repeating the same tool call to prevent a loop.",
+                        last_model,
+                        elapsed,
+                        tool_events,
+                        None,
+                    )
+                seen_calls.add(sig)
+                step_calls.append((tool_name, tool_args))
 
-            tool_res = self.mcp.execute_tool(tool_name, tool_args, user_confirmed=False)
-            if tool_res.requires_confirmation:
-                pending = self.create_pending_confirmation(
-                    session_id=session_id,
-                    tool_name=tool_name,
-                    arguments=tool_args,
-                    originating_request=user_text,
+            batch_results = self.mcp.execute_batch(step_calls, user_confirmed=False)
+            result_blocks: list[str] = []
+            for (tool_name, tool_args), tool_res in zip(step_calls, batch_results):
+                if tool_res.requires_confirmation:
+                    pending = self.create_pending_confirmation(
+                        session_id=session_id,
+                        tool_name=tool_name,
+                        arguments=tool_args,
+                        originating_request=user_text,
+                    )
+                    elapsed = round((time.perf_counter() - started) * 1000.0, 2)
+                    return (
+                        self._build_confirmation_prompt_text(pending),
+                        last_model,
+                        elapsed,
+                        tool_events,
+                        pending,
+                    )
+
+                self._record_tool_in_task_context(session_id, tool_name, tool_args, tool_res)
+                tool_events.append(
+                    {
+                        "tool": tool_name,
+                        "arguments": tool_args,
+                        "success": tool_res.success,
+                        "duration_ms": tool_res.duration_ms,
+                        "cached": tool_res.cached,
+                    }
                 )
-                elapsed = round((time.perf_counter() - started) * 1000.0, 2)
-                return (
-                    self._build_confirmation_prompt_text(pending),
-                    last_model,
-                    elapsed,
-                    tool_events,
-                    pending,
+                payload = tool_res.output if tool_res.success else {"error": tool_res.error}
+                result_blocks.append(
+                    f"TOOL RESULT for '{tool_name}' (success={tool_res.success}):\n"
+                    f"{json.dumps(payload, ensure_ascii=False)}"
                 )
 
-            self._record_tool_in_task_context(session_id, tool_name, tool_args, tool_res)
-            tool_events.append(
-                {
-                    "tool": tool_name,
-                    "arguments": tool_args,
-                    "success": tool_res.success,
-                    "duration_ms": tool_res.duration_ms,
-                }
-            )
             messages.append({"role": "assistant", "content": reply_text})
-            payload = tool_res.output if tool_res.success else {"error": tool_res.error}
             messages.append(
                 {
                     "role": "user",
                     "content": (
-                        f"TOOL RESULT for '{tool_name}' (success={tool_res.success}):\n"
-                        f"{json.dumps(payload, ensure_ascii=False)}\n"
-                        "Now answer the user accurately using ONLY verified values from this result."
+                        "\n\n".join(result_blocks)
+                        + "\nNow answer the user accurately using ONLY verified values and sources from the result(s) above."
                     ),
                 }
             )
@@ -1331,21 +1373,26 @@ class JarvisOrchestrator:
             )
 
     @staticmethod
-    def _parse_tool_call(text: str) -> tuple[str, dict[str, Any]] | None:
-        match = _TOOL_CALL_TAG_RE.search(text)
-        if not match:
-            return None
-        try:
-            payload = json.loads(match.group(1))
-        except json.JSONDecodeError:
-            return None
-        if not isinstance(payload, dict):
-            return None
-        tool_name = str(payload.get("tool") or "").strip()
-        arguments = payload.get("arguments")
-        if not tool_name or not isinstance(arguments, dict):
-            return None
-        return tool_name, arguments
+    def _parse_tool_calls(text: str) -> list[tuple[str, dict[str, Any]]]:
+        """Parse one or more structured <tool_call>{...}</tool_call> blocks."""
+        calls: list[tuple[str, dict[str, Any]]] = []
+        for match in _TOOL_CALL_TAG_RE.finditer(text):
+            try:
+                payload = json.loads(match.group(1))
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            tool_name = str(payload.get("tool") or "").strip()
+            arguments = payload.get("arguments")
+            if tool_name and isinstance(arguments, dict):
+                calls.append((tool_name, arguments))
+        return calls
+
+    @classmethod
+    def _parse_tool_call(cls, text: str) -> tuple[str, dict[str, Any]] | None:
+        calls = cls._parse_tool_calls(text)
+        return calls[0] if calls else None
 
     @staticmethod
     def _build_confirmation_prompt_text(pending: PendingAction) -> str:
@@ -1378,7 +1425,7 @@ class JarvisOrchestrator:
             return f"Run Spotify action '{act}'."
         if tool_name == "media_control":
             return f"Send local media control '{arguments.get('action')}'."
-        if tool_name == "open_website":
+        if tool_name in ("open_website", "browser_open_url"):
             return f"Open website {arguments.get('url')} in the default browser."
         if tool_name == "delete_file":
             return f"Permanently delete file '{arguments.get('path')}'."
@@ -1448,6 +1495,12 @@ class JarvisOrchestrator:
             else "Not detected"
         )
         session_id = self.current_session.id if self.current_session else "none"
+        sp_snap = snap.get("spotify", {})
+        sp_label = (
+            f"Connected ({sp_snap.get('account_name') or 'Spotify'}, {sp_snap.get('account_product') or 'unknown'})"
+            if sp_snap.get("connected")
+            else "Not connected (local Windows fallback active)"
+        )
         lines = [
             "Jarvis System Status:",
             f"  Provider   : {self.llm_client.provider_name} ({'Connected' if snap['ollama']['connected'] else 'Offline'})",
@@ -1456,6 +1509,7 @@ class JarvisOrchestrator:
             f"  RAM        : {ram_text}",
             f"  GPU        : {gpu_text}",
             f"  Voice      : {snap['voice']['summary']}",
+            f"  Spotify    : {sp_label}",
             f"  MCP Tools  : {snap['mcp']['registered_tool_count']} registered",
             f"  Memory DB  : {snap['memory']['database_path']} (FTS5={'on' if snap['memory']['fts5_enabled'] else 'off'}, session={session_id})",
         ]
@@ -1595,14 +1649,69 @@ class JarvisOrchestrator:
             if detail:
                 return detail
             return f"Spotify action `{output.get('action')}` completed."
+        if tool_name == "spotify_status":
+            if output.get("detail"):
+                lines = [f"**Spotify Status**: {output['detail']}"]
+                dev = output.get("device") or (
+                    output.get("playback").get("device")
+                    if isinstance(output.get("playback"), dict)
+                    else None
+                )
+                if isinstance(dev, dict) and dev.get("name"):
+                    vol = dev.get("volume_percent")
+                    vol_str = f" · Volume {vol}%" if vol is not None else ""
+                    lines.append(f"- Device: **{dev['name']}** ({dev.get('type', 'Device')}){vol_str}")
+                return "\n".join(lines)
+            return "Spotify playback status is currently unavailable."
+        if tool_name == "spotify_devices":
+            devices = output.get("devices") or []
+            if not devices:
+                return str(output.get("detail") or "No Spotify Connect playback devices are currently active.")
+            lines = [f"**Available Spotify Devices ({len(devices)})**:"]
+            for idx, d in enumerate(devices, start=1):
+                active_tag = " **[Active]**" if d.get("is_active") else ""
+                vol_str = f" · Vol {d['volume_percent']}%" if d.get("volume_percent") is not None else ""
+                lines.append(f"{idx}. **{d.get('name')}** ({d.get('type', 'Device')}){active_tag}{vol_str}")
+            return "\n".join(lines)
         if tool_name == "media_control":
             if output.get("executed"):
                 return f"Executed media control `{output.get('action')}`."
             return f"Media control `{output.get('action')}` did not run: {output.get('detail', 'Unavailable on this OS.')}"
-        if tool_name == "open_website":
+        if tool_name in ("open_website", "browser_open_url"):
             if output.get("opened"):
-                return f"Opened `{output.get('url')}` in your default browser."
-            return f"Could not open `{output.get('url')}`."
+                method = output.get("method")
+                via = f" ({method})" if method and method != "none" else ""
+                return f"Opened `{output.get('url')}` in your default browser{via}."
+            return f"Could not open `{output.get('url')}`: {output.get('detail', 'Browser launcher unavailable.')}"
+        if tool_name == "web_search":
+            if not output.get("available"):
+                return f"**Web Search unavailable**: {output.get('detail', 'Online search is disabled or offline.')}"
+            results = output.get("results") or []
+            if not results:
+                return f"**Web Search** (`{output.get('query')}`): {output.get('detail', 'No matching results found.')}"
+            provider = output.get("provider", "online")
+            lines = [f"**Web Search Results for \"{output.get('query')}\"** *(retrieved online via {provider})*:"]
+            for idx, item in enumerate(results, start=1):
+                title = item.get("title") or item.get("url") or "Result"
+                url = item.get("url") or ""
+                source = item.get("source") or ""
+                snippet = item.get("snippet") or ""
+                src_badge = f" — `{source}`" if source else ""
+                lines.append(f"{idx}. [{title}]({url}){src_badge}")
+                if snippet:
+                    lines.append(f"   {snippet}")
+            return "\n".join(lines)
+        if tool_name == "fetch_webpage":
+            if not output.get("fetched"):
+                return f"**Webpage fetch failed** (`{output.get('url')}`): {output.get('detail', 'Unable to extract page content.')}"
+            title = output.get("title") or output.get("final_url") or output.get("url")
+            final_url = output.get("final_url") or output.get("url")
+            excerpt = str(output.get("content") or "")[:1600]
+            trunc_note = "\n\n*(Content truncated for readability.)*" if output.get("truncated") or len(str(output.get("content") or "")) > 1600 else ""
+            return (
+                f"**Extracted Webpage Content** *(retrieved online)*:\n"
+                f"**{title}** — {final_url}\n\n{excerpt}{trunc_note}"
+            )
         if tool_name in ("create_text_file", "rename_file", "move_file", "delete_file"):
             if output.get("created"):
                 return f"Created `{output.get('path')}` ({output.get('bytes_written', 0)} bytes)."
@@ -1630,5 +1739,9 @@ class JarvisOrchestrator:
     def shutdown(self) -> None:
         self.logger.info("Shutting down Jarvis orchestrator.")
         self.stop_generation()
-        self.voice.stop_continuous_listening()
+        self.voice.shutdown()
+        self.mcp.shutdown()
+        close_fn = getattr(self.llm_client.provider, "close", None)
+        if callable(close_fn):
+            close_fn()
         self.database.close()

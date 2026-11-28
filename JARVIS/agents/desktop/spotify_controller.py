@@ -178,15 +178,17 @@ class MediaSessionState:
 
 
 class SpotifyController:
-    """Manages local Spotify detection, launching, URI navigation, and verified playback."""
+    """Manages official Spotify Web API playback with local Windows desktop/GSMTC fallback."""
 
     def __init__(
         self,
         platform_name: str | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        web_api: Any | None = None,
     ) -> None:
         self._platform = platform_name or platform.system()
         self._sleep = sleep_fn
+        self.web_api = web_api
 
     # ------------------------------------------------------------------
     # Detection & OS Primitives (cleanly overridable/mockable in tests)
@@ -427,34 +429,168 @@ class SpotifyController:
     # Unified High-Level Control Entry Point
     # ------------------------------------------------------------------
 
+    def _execute_via_web_api(
+        self,
+        act: str,
+        query: str,
+        steps: int,
+        volume_percent: int | None,
+        device: str | None,
+    ) -> dict[str, Any] | None:
+        """Attempt the request via official Spotify Web API when connected."""
+        api = self.web_api
+        if api is None or not api.is_connected():
+            return None
+
+        if act == "status":
+            return api.get_playback_status()
+        if act == "devices":
+            return api.list_devices()
+        if act == "select_device":
+            return api.select_device(device or query, play=False)
+        if act == "play_song":
+            return api.play_song(query, device=device)
+        if act == "play_artist":
+            return api.play_artist(query, device=device)
+        if act in ("play_playlist", "play_favourite"):
+            return api.play_playlist(query, device=device)
+        if act in ("play_liked", "play_saved"):
+            return api.play_saved_tracks(device=device)
+        if act in ("play", "resume"):
+            return api.resume(device=device)
+        if act in ("pause", "stop"):
+            return api.pause(device=device)
+        if act in ("next", "previous"):
+            return api.skip_track(act, device=device)
+        if act in ("volume_set", "volume_up", "volume_down", "mute"):
+            return api.set_volume(
+                volume_percent=volume_percent,
+                action=act,
+                steps=steps,
+                device=device,
+            )
+        return None
+
+    @staticmethod
+    def _attach_fallback(result: dict[str, Any], web_fallback_reason: str) -> dict[str, Any]:
+        if web_fallback_reason:
+            result["fallback_used"] = True
+            result["web_api_fallback_reason"] = web_fallback_reason
+            base_detail = str(result.get("detail") or "").strip()
+            note = f"(Local Windows fallback used because: {web_fallback_reason})"
+            result["detail"] = f"{base_detail} {note}".strip() if base_detail else note
+        return result
+
     def execute(
         self,
         action: str,
         query: str = "",
         steps: int = 2,
         favourite_playlist: str = "",
+        volume_percent: int | None = None,
+        device: str | None = None,
     ) -> dict[str, Any]:
-        """Execute a verified Spotify or volume control request and return honest status."""
+        """Execute a verified Spotify playback/device/volume command (Web API first, Windows fallback)."""
         act = (action or "play").strip().lower()
+        effective_query = (query or "").strip()
+
+        # Favourite playlist check — never invent a playlist name
+        if act == "play_favourite":
+            effective_query = effective_query or (favourite_playlist or "").strip()
+            if not effective_query:
+                return {
+                    "source_type": "local_system",
+                    "action": act,
+                    "installed": self.detect_installation().installed,
+                    "opened": False,
+                    "playback_started": False,
+                    "playback_verified": False,
+                    "needs_clarification": True,
+                    "clarification_kind": "favourite_playlist",
+                    "detail": (
+                        "I don't know which playlist is your favourite yet. "
+                        "Which playlist name or Spotify playlist link should I remember as your favourite?"
+                    ),
+                }
+
+        # Web-API-only device commands when Spotify Web API is not connected
+        if act in ("devices", "select_device") and (self.web_api is None or not self.web_api.is_connected()):
+            return {
+                "source_type": "spotify_web_api",
+                "ok": False,
+                "action": act,
+                "playback_started": False,
+                "playback_verified": False,
+                "detail": "Spotify Web API is not connected. Connect your Spotify account in Settings to list or switch Spotify Connect devices.",
+            }
+
+        # Step 0: Official Spotify Web API primary path (when connected)
+        web_fallback_reason = ""
+        if act != "open":
+            api_res = self._execute_via_web_api(
+                act=act,
+                query=effective_query,
+                steps=steps,
+                volume_percent=volume_percent,
+                device=device,
+            )
+            if api_res is not None:
+                if api_res.get("ok") or not api_res.get("fallback_recommended", False):
+                    return api_res
+                web_fallback_reason = str(api_res.get("detail") or "Spotify Web API playback unavailable.")
+                if act in ("devices", "select_device", "volume_set"):
+                    return api_res
+
+        if act == "volume_set":
+            return {
+                "source_type": "local_system",
+                "ok": False,
+                "action": "volume_set",
+                "executed": False,
+                "playback_verified": False,
+                "detail": (
+                    "Setting an exact Spotify volume percentage requires a connected Spotify Premium Web API session. "
+                    "You can connect Spotify in Settings, or use volume up / volume down / mute for local Windows media keys."
+                ),
+            }
+
+        if act == "play_saved":
+            act = "play_liked"
 
         if act in ("volume_up", "volume_down", "mute"):
-            return self.adjust_volume(act, steps=steps)
+            res = self.adjust_volume(act, steps=steps)
+            if web_fallback_reason:
+                res["fallback_used"] = True
+                res["web_api_fallback_reason"] = web_fallback_reason
+                res["detail"] = f"{res.get('detail', '')} (Fallback used because: {web_fallback_reason})".strip()
+            return res
 
         install = self.detect_installation()
 
         if act == "status":
             session = self.query_media_session()
-            return {
+            out: dict[str, Any] = {
                 "source_type": "local_system",
                 "action": "status",
                 "installed": install.installed,
                 "install_method": install.method,
                 "spotify_running": self.is_spotify_running(),
+                "spotify_web_api_connected": bool(self.web_api and self.web_api.is_connected()),
                 "playback_verified": session.verified and session.playback_status == "Playing",
                 "media_session": session.to_dict(),
             }
+            if web_fallback_reason:
+                out["fallback_used"] = True
+                out["web_api_fallback_reason"] = web_fallback_reason
+            return out
 
         if not install.installed:
+            detail_msg = (
+                "Spotify does not appear to be installed on this machine. "
+                f"({install.detail})"
+            )
+            if web_fallback_reason:
+                detail_msg = f"{web_fallback_reason} Local fallback also unavailable: {detail_msg}"
             return {
                 "source_type": "local_system",
                 "action": act,
@@ -462,32 +598,10 @@ class SpotifyController:
                 "opened": False,
                 "playback_started": False,
                 "playback_verified": False,
-                "detail": (
-                    "Spotify does not appear to be installed on this machine. "
-                    f"({install.detail})"
-                ),
+                "fallback_used": bool(web_fallback_reason),
+                "web_api_fallback_reason": web_fallback_reason,
+                "detail": detail_msg,
             }
-
-        # Favourite playlist check — never invent a playlist name or claim Spotify account access
-        effective_query = (query or "").strip()
-        if act == "play_favourite":
-            effective_query = effective_query or (favourite_playlist or "").strip()
-            if not effective_query:
-                return {
-                    "source_type": "local_system",
-                    "action": act,
-                    "installed": True,
-                    "opened": False,
-                    "playback_started": False,
-                    "playback_verified": False,
-                    "needs_clarification": True,
-                    "clarification_kind": "favourite_playlist",
-                    "detail": (
-                        "I don't know which playlist is your favourite yet, and Jarvis does not "
-                        "have authenticated Spotify account access to guess your library. "
-                        "Which playlist name or Spotify playlist link should I remember as your favourite?"
-                    ),
-                }
 
         # Step 1: Ensure Spotify is open
         was_running = self.is_spotify_running()
@@ -575,17 +689,20 @@ class SpotifyController:
                 if verified_ok
                 else f"Sent pause command ({cmd_detail}), but playback state could not be verified as paused (current state: {after_state.playback_status})."
             )
-            return {
-                "source_type": "local_system",
-                "action": act,
-                "installed": True,
-                "opened": opened,
-                "command_sent": cmd_sent,
-                "playback_started": is_playing,
-                "playback_verified": verified_ok,
-                "media_session": after_state.to_dict(),
-                "detail": detail,
-            }
+            return self._attach_fallback(
+                {
+                    "source_type": "local_system",
+                    "action": act,
+                    "installed": True,
+                    "opened": opened,
+                    "command_sent": cmd_sent,
+                    "playback_started": is_playing,
+                    "playback_verified": verified_ok,
+                    "media_session": after_state.to_dict(),
+                    "detail": detail,
+                },
+                web_fallback_reason,
+            )
 
         if cmd_action in ("next", "previous"):
             track_changed = (
@@ -605,17 +722,20 @@ class SpotifyController:
                 if (track_changed or is_playing)
                 else f"Sent '{cmd_action}' track command ({cmd_detail}), but Windows did not confirm a track change yet."
             )
-            return {
-                "source_type": "local_system",
-                "action": act,
-                "installed": True,
-                "opened": opened,
-                "command_sent": cmd_sent,
-                "playback_started": is_playing,
-                "playback_verified": bool(track_changed or is_playing),
-                "media_session": after_state.to_dict(),
-                "detail": detail,
-            }
+            return self._attach_fallback(
+                {
+                    "source_type": "local_system",
+                    "action": act,
+                    "installed": True,
+                    "opened": opened,
+                    "command_sent": cmd_sent,
+                    "playback_started": is_playing,
+                    "playback_verified": bool(track_changed or is_playing),
+                    "media_session": after_state.to_dict(),
+                    "detail": detail,
+                },
+                web_fallback_reason,
+            )
 
         # Play / Resume / Content URI verification — NEVER claim playing unless verified!
         track_desc = (
@@ -652,17 +772,20 @@ class SpotifyController:
                     "Make sure a track is queued in Spotify and an audio output device is active."
                 )
 
-        return {
-            "source_type": "local_system",
-            "action": act,
-            "installed": True,
-            "opened": opened,
-            "uri_used": uri_used,
-            "uri_opened": uri_opened,
-            "target": target_label,
-            "command_sent": cmd_sent,
-            "playback_started": is_playing,
-            "playback_verified": is_playing,
-            "media_session": after_state.to_dict(),
-            "detail": detail,
-        }
+        return self._attach_fallback(
+            {
+                "source_type": "local_system",
+                "action": act,
+                "installed": True,
+                "opened": opened,
+                "uri_used": uri_used,
+                "uri_opened": uri_opened,
+                "target": target_label,
+                "command_sent": cmd_sent,
+                "playback_started": is_playing,
+                "playback_verified": is_playing,
+                "media_session": after_state.to_dict(),
+                "detail": detail,
+            },
+            web_fallback_reason,
+        )
