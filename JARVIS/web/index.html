@@ -333,6 +333,14 @@
                     <select id="set-speaker-device"><option value="">System default</option></select>
                   </label>
                   <label class="field">
+                    <span>Whisper STT model (.bin)</span>
+                    <div style="display:flex;gap:8px;align-items:center;">
+                      <select id="set-stt-model-select" style="flex:1;"></select>
+                      <button type="button" class="btn-ghost-sm" id="btn-toggle-stt-model" title="Toggle between current and previous Whisper STT model">Switch to previous</button>
+                    </div>
+                    <input type="text" id="set-stt-model-path" placeholder="data/models/whisper/ggml-base.en.bin" />
+                  </label>
+                  <label class="field">
                     <span>Piper voice model path (.onnx)</span>
                     <input type="text" id="set-tts-voice-path" placeholder="data/models/piper/en_US-lessac-medium.onnx" />
                   </label>

@@ -305,6 +305,126 @@ class TestVoiceRealtimeAndSpotifyFixes(unittest.TestCase):
         self.assertEqual(rt.interruption_count, 1)
         self.assertEqual(rt.state, "user_speaking")
 
+    def test_whisper_stt_model_switching_and_catalog(self) -> None:
+        from voice.speech_to_text import WhisperCppSTT
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wdir = root / "data" / "models" / "whisper"
+            wdir.mkdir(parents=True, exist_ok=True)
+            (wdir / "ggml-base.en.bin").write_bytes(b"0" * 1024)
+            (wdir / "ggml-tiny.en.bin").write_bytes(b"0" * 512)
+
+            stt = WhisperCppSTT(
+                {
+                    "enabled": True,
+                    "model_path": "data/models/whisper/ggml-base.en.bin",
+                    "previous_model_path": "data/models/whisper/ggml-tiny.en.bin",
+                },
+                project_root=root,
+            )
+            models = stt.list_local_models()
+            by_name = {m["filename"]: m for m in models}
+            self.assertIn("ggml-base.en.bin", by_name)
+            self.assertIn("ggml-tiny.en.bin", by_name)
+            self.assertTrue(by_name["ggml-base.en.bin"]["installed"])
+            self.assertTrue(by_name["ggml-base.en.bin"]["active"])
+
+            # Switch to previous model (ggml-tiny.en.bin) -> previous becomes ggml-base.en.bin
+            stt.set_model_path("data/models/whisper/ggml-tiny.en.bin")
+            self.assertEqual(stt.model_path.name, "ggml-tiny.en.bin")
+            self.assertEqual(stt.previous_model_path.name, "ggml-base.en.bin")
+
+            # Toggle back to ggml-base.en.bin
+            stt.set_model_path("data/models/whisper/ggml-base.en.bin")
+            self.assertEqual(stt.model_path.name, "ggml-base.en.bin")
+            self.assertEqual(stt.previous_model_path.name, "ggml-tiny.en.bin")
+
+    def test_piper1_gpl_synthesize_wav_and_noise_free_speech_filter(self) -> None:
+        from unittest import mock
+        from voice.text_to_speech import PiperTTS
+
+        # Repeated json noise, emojis, raw paths, braces, and JSON KV fragments must never be spoken
+        noisy = (
+            'json, json, json {"tool": "spotify_control", "arguments": {"action": "next"}} '
+            '🎵🔥 C:\\Users\\Test\\audio.wav === Now playing Starlight! 🚀'
+        )
+        clean = strip_markdown_for_speech(noisy)
+        self.assertNotIn("json", clean.lower())
+        self.assertNotIn("🎵", clean)
+        self.assertNotIn("C:\\Users", clean)
+        self.assertIn("Now playing Starlight", clean)
+        self.assertEqual(strip_markdown_for_speech("json json json"), "")
+
+        # Verify OHF-Voice/piper1-gpl synthesize_wav() path works in-memory without touching CLI --json-input
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model_file = root / "data" / "models" / "piper" / "voice.onnx"
+            model_file.parent.mkdir(parents=True, exist_ok=True)
+            model_file.write_bytes(b"fake-onnx")
+
+            tts = PiperTTS(
+                {"enabled": True, "voice_model_path": str(model_file)},
+                project_root=root,
+            )
+
+            class _FakePiper1GplVoice:
+                def __init__(self) -> None:
+                    self.calls: list[str] = []
+
+                def synthesize_wav(self, text: str, wav_file: wave.Wave_write, syn_config: Any = None) -> None:
+                    self.calls.append(text)
+                    wav_file.setnchannels(1)
+                    wav_file.setsampwidth(2)
+                    wav_file.setframerate(22050)
+                    wav_file.writeframes(b"\x01\x02" * 200)
+
+            fake_voice = _FakePiper1GplVoice()
+            with (
+                mock.patch.object(PiperTTS, "is_python_package_installed", return_value=True),
+                mock.patch.object(PiperTTS, "find_cli_binary", return_value=Path("/usr/bin/piper")),
+                mock.patch.object(tts, "_get_or_load_python_voice_locked", return_value=fake_voice),
+            ):
+                wav_bytes = tts.synthesize_to_bytes("Hello there! 🎵")
+                self.assertGreater(len(wav_bytes), 44)
+                self.assertEqual(fake_voice.calls, ["Hello there!"])
+
+    def test_reference_repo_utility_tools_and_intent_routing(self) -> None:
+        from agents.utilities.utility_tools import UtilitiesAgentPlugin, convert_unit_value, safe_eval_math
+
+        # OpenJarvis AST calculator safety & accuracy
+        self.assertAlmostEqual(safe_eval_math("245 * 2 + sqrt(144)"), 502.0)
+        with self.assertRaises(ValueError):
+            safe_eval_math("__import__('os').system('echo nope')")
+
+        # Unit conversion
+        miles, cat = convert_unit_value(100, "km", "miles")
+        self.assertEqual(cat, "length")
+        self.assertAlmostEqual(miles, 62.1371, places=3)
+        deg_f, tcat = convert_unit_value(0, "C", "F")
+        self.assertEqual(tcat, "temperature")
+        self.assertAlmostEqual(deg_f, 32.0)
+
+        # Notes persistence
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = UtilitiesAgentPlugin(project_root=Path(tmp))
+            added = plugin._tool_manage_notes({"action": "add", "text": "Buy coffee"})
+            self.assertEqual(added["count"], 1)
+            listed = plugin._tool_manage_notes({"action": "list"})
+            self.assertEqual(listed["count"], 1)
+            deleted = plugin._tool_manage_notes({"action": "delete", "note_id": added["note"]["id"]})
+            self.assertTrue(deleted["deleted"])
+
+        # IntentRouter routes to OpenJarvis & Friday tools deterministically
+        router = IntentRouter()
+        self.assertEqual(router.route("calculate 15 * 4 + 2").tool_name, "calculator")
+        self.assertEqual(router.route("what's the weather in Mumbai?").tool_name, "get_weather")
+        self.assertEqual(router.route("give me the latest world news").tool_name, "get_world_news")
+        self.assertEqual(router.route("open world monitor").tool_name, "open_world_monitor")
+        self.assertEqual(router.route("convert 50 km to miles").tool_name, "convert_units")
+        self.assertEqual(router.route("add a note: call dentist").tool_name, "manage_notes")
+        self.assertEqual(router.route("read my clipboard").tool_name, "clipboard_tool")
+
 
 if __name__ == "__main__":
     unittest.main()

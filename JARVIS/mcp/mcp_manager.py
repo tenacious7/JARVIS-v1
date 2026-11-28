@@ -16,6 +16,7 @@ from agents.desktop.desktop_tools import DesktopAgentPlugin
 from agents.desktop.spotify_controller import SpotifyController
 from agents.files.file_tools import FileAgentPlugin
 from agents.system.system_tools import SystemAgentPlugin
+from agents.utilities.utility_tools import UtilitiesAgentPlugin
 from agents.web.search_tools import WebSearchAgentPlugin
 from mcp.tool_executor import ToolExecutionResult, ToolExecutor
 from mcp.tool_registry import ToolDefinition, ToolRegistry
@@ -56,6 +57,10 @@ class MCPManager:
         self._favourite_playlist_provider = favourite_playlist_provider
         self.desktop_plugin: DesktopAgentPlugin | None = None
         self.web_plugin = WebSearchAgentPlugin(enabled=internet_search_enabled)
+        self.utilities_plugin = UtilitiesAgentPlugin(
+            project_root=self._project_root,
+            internet_enabled=internet_search_enabled,
+        )
         self.registry = ToolRegistry()
         self.executor = ToolExecutor(
             registry=self.registry,
@@ -72,6 +77,7 @@ class MCPManager:
 
     def set_internet_search_enabled(self, enabled: bool) -> None:
         self.web_plugin.enabled = bool(enabled)
+        self.utilities_plugin.enabled = bool(enabled)
 
     def initialize(self) -> None:
         """Register all verified local agent plugin tools and meta-discovery tool."""
@@ -92,6 +98,7 @@ class MCPManager:
                 default_workspace=default_workspace,
             ),
             self.web_plugin,
+            self.utilities_plugin,
         ]
 
         for plugin in plugins:

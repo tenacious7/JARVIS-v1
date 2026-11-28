@@ -451,6 +451,14 @@ class TestAllRegisteredToolsExecution(unittest.TestCase):
             # Web (2 tools)
             "web_search": {"query": "python release", "max_results": 3},
             "fetch_webpage": {"url": "https://example.com"},
+            # Reference-adapted & utility tools (7 tools)
+            "calculator": {"expression": "12 * 8 + sqrt(16)"},
+            "get_weather": {"location": "Tokyo"},
+            "get_world_news": {"topic": "world", "limit": 2},
+            "open_world_monitor": {},
+            "convert_units": {"value": 10, "from_unit": "km", "to_unit": "miles"},
+            "manage_notes": {"action": "list"},
+            "clipboard_tool": {"action": "write", "text": "jarvis clipboard test"},
         }
 
         self.assertEqual(set(sample_args.keys()), tool_names, f"Tool mismatch: missing={sorted(tool_names - set(sample_args.keys()))}, extra={sorted(set(sample_args.keys()) - tool_names)}")
@@ -462,14 +470,27 @@ class TestAllRegisteredToolsExecution(unittest.TestCase):
         fake_page_html = (
             b"<html><head><title>Example Page</title></head><body><p>Hello readable content.</p></body></html>"
         )
+        fake_rss = (
+            b"<rss><channel><item><title>Global Science Milestone</title>"
+            b"<description>Breakthrough achieved.</description><link>https://example.org/news</link></item></channel></rss>"
+        )
 
         def fake_http_request(_self: Any, method: str, url: str, **_kwargs: Any) -> tuple[int, dict[str, str], bytes]:
             if "duckduckgo.com" in url:
                 return 200, {"content-type": "text/html"}, fake_search_html
             return 200, {"content-type": "text/html"}, fake_page_html
 
+        def fake_util_http_get(_self: Any, url: str, timeout: float = 8.0) -> bytes:
+            if "geocoding-api.open-meteo.com" in url:
+                return b'{"results":[{"name":"Tokyo","country":"Japan","latitude":35.68,"longitude":139.69}]}'
+            if "api.open-meteo.com" in url:
+                return b'{"current":{"temperature_2m":21.5,"apparent_temperature":21.0,"relative_humidity_2m":55,"weather_code":1,"wind_speed_10m":11.2}}'
+            return fake_rss
+
         with (
             mock.patch("agents.desktop.desktop_tools.webbrowser.open", return_value=True),
+            mock.patch("agents.utilities.utility_tools.webbrowser.open", return_value=True),
+            mock.patch("agents.utilities.utility_tools.UtilitiesAgentPlugin._http_get", fake_util_http_get),
             mock.patch("agents.desktop.desktop_tools.subprocess.Popen", return_value=mock.MagicMock(pid=1234)),
             mock.patch("agents.desktop.desktop_tools.shutil.which", return_value="/usr/bin/notepad"),
             mock.patch("agents.desktop.desktop_tools.platform.system", return_value="Linux"),
@@ -506,6 +527,13 @@ class TestAllRegisteredToolsExecution(unittest.TestCase):
                 "media_control",
                 "web_search",
                 "fetch_webpage",
+                "calculator",
+                "get_weather",
+                "get_world_news",
+                "open_world_monitor",
+                "convert_units",
+                "manage_notes",
+                "clipboard_tool",
                 "stop_process",
             ]
 

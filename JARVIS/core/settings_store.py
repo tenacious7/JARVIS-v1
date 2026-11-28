@@ -20,6 +20,8 @@ DEFAULT_USER_SETTINGS: dict[str, Any] = {
         "continuous_listening": False,
         "input_device_index": None,
         "output_device_index": None,
+        "stt_model_path": "data/models/whisper/ggml-base.en.bin",
+        "stt_previous_model_path": "data/models/whisper/ggml-tiny.en.bin",
         "tts_voice_path": "data/models/piper/en_US-lessac-medium.onnx",
         "speech_speed": 1.0,
     },

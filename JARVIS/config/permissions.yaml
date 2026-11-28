@@ -32,6 +32,11 @@ tool_policies:
   fetch_webpage: "read_only"
   spotify_status: "read_only"
   spotify_devices: "read_only"
+  calculator: "read_only"
+  get_weather: "read_only"
+  get_world_news: "read_only"
+  convert_units: "read_only"
+  manage_notes: "read_only"
 
   # Guarded actions — evaluated by risk level & scoped persistent consent
   open_application: "requires_confirmation"
@@ -48,6 +53,8 @@ tool_policies:
   desktop_launch_app: "requires_confirmation"
   browser_open_url: "requires_confirmation"
   file_write: "requires_confirmation"
+  open_world_monitor: "requires_confirmation"
+  clipboard_tool: "requires_confirmation"
 
   # Strictly forbidden actions
   shell_execute: "forbidden"
@@ -66,6 +73,8 @@ risk_levels:
   browser_open_url: "low"
   media_control: "low"
   spotify_control: "low"
+  open_world_monitor: "low"
+  clipboard_tool: "low"
 
   # LEVEL 2 — MEDIUM RISK
   open_folder: "medium"

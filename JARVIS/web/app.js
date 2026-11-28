@@ -129,6 +129,9 @@
     setContinuousListening: document.getElementById("set-continuous-listening"),
     setMicDevice: document.getElementById("set-mic-device"),
     setSpeakerDevice: document.getElementById("set-speaker-device"),
+    setSttModelSelect: document.getElementById("set-stt-model-select"),
+    setSttModelPath: document.getElementById("set-stt-model-path"),
+    btnToggleSttModel: document.getElementById("btn-toggle-stt-model"),
     setTtsVoicePath: document.getElementById("set-tts-voice-path"),
     setSpeechSpeed: document.getElementById("set-speech-speed"),
     valSpeechSpeed: document.getElementById("val-speech-speed"),
@@ -890,7 +893,7 @@
     "e.g", "i.e", "no", "fig", "vol", "inc", "ltd", "corp", "approx",
   ]);
 
-  const TTS_BARE_LANG_RE = /^(?:json|yaml|yml|bash|sh|powershell|python|py|javascript|js|typescript|ts|html|css|xml|sql)$/i;
+  const TTS_BARE_LANG_RE = /^(?:(?:json|yaml|yml|bash|sh|powershell|python|py|javascript|js|typescript|ts|html|css|xml|sql|code)\b[\s,.:;]*)+$/i;
 
   function cleanTextForBrowserSpeech(text) {
     let cleaned = String(text || "");
@@ -899,19 +902,32 @@
     // Strip closed and unclosed fenced code blocks (prevents speaking 'json' aloud)
     cleaned = cleaned.replace(/```[a-zA-Z0-9_+-]*[\s\S]*?```/g, " ");
     cleaned = cleaned.replace(/```[a-zA-Z0-9_+-]*[\s\S]*$/g, " ");
-    // Strip raw JSON objects
+    // Strip raw JSON arrays/objects and key-value fragments
+    cleaned = cleaned.replace(/\[\s*\{[\s\S]*?\}\s*\]/g, " ");
     cleaned = cleaned.replace(/\{[\s\S]*?"[\w-]+"\s*:[\s\S]*?\}/g, " ");
-    // Replace markdown links with display text and strip raw URLs / Spotify URIs
+    cleaned = cleaned.replace(/(?:^|\s)"(?:tool|arguments|action|query|url|uri|output_file|speaker_id|length_scale|status|error|ok|result|detail)"\s*:\s*[^\n,;]+/gi, " ");
+    cleaned = cleaned.replace(/<\/?[a-zA-Z_][a-zA-Z0-9_:-]*(?:\s+[^>]*)?>/g, " ");
+    // Replace markdown links with display text and strip raw URLs / Spotify URIs / Windows paths
     cleaned = cleaned.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, "$1");
-    cleaned = cleaned.replace(/(?:https?:\/\/\S+|spotify:\S+)/gi, " ");
+    cleaned = cleaned.replace(/(?:https?:\/\/\S+|spotify:\S+|www\.\S+)/gi, " ");
+    cleaned = cleaned.replace(/\b[A-Za-z]:\\(?:[^\s,;"'()]+)/g, " ");
     // Strip technical parenthetical metadata not meant to be spoken aloud
     cleaned = cleaned.replace(
       /\s*\((?:verified playing|Remembered permission[^)]*|Local Windows fallback[^)]*|live local telemetry|live nvidia-smi telemetry|retrieved online[^)]*)\)/gi,
       ""
     );
     cleaned = cleaned.replace(/`([^`]+)`/g, "$1");
-    cleaned = cleaned.replace(/[`*_#>~|]+/g, " ");
-    cleaned = cleaned.replace(/\s+/g, " ").trim();
+    cleaned = cleaned.replace(/[-=_*~#]{3,}/g, " ");
+    // Strip emojis & non-speech dingbats that cause Piper audio noise glitches
+    cleaned = cleaned.replace(/[\u2600-\u27BF\u2300-\u23FF\u2500-\u25FF\u2B00-\u2BFF]/g, " ");
+    cleaned = cleaned.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, " ");
+    cleaned = cleaned.replace(/[{}\[\]\\|^~<>`*_#>]+/g, " ");
+    cleaned = cleaned.replace(/\bjson(?:\s*[,.:;/-]?\s*json)+\b/gi, " ");
+    cleaned = cleaned.replace(/\s*\n+\s*/g, ". ");
+    cleaned = cleaned.replace(/\.{2,}/g, ".");
+    cleaned = cleaned.replace(/\s+([.,!?;:])/g, "$1");
+    cleaned = cleaned.replace(/\s+/g, " ").replace(/^[\s.,;:-]+|[\s,;:-]+$/g, "");
+    if (!cleaned || !/[A-Za-z0-9]/.test(cleaned)) return "";
     if (TTS_BARE_LANG_RE.test(cleaned)) return "";
     return cleaned;
   }
@@ -2492,6 +2508,10 @@
     el.setAutoSpeak.checked = Boolean(s.voice?.auto_speak_responses);
     el.setWakeWord.checked = Boolean(s.voice?.wake_word_enabled);
     el.setContinuousListening.checked = Boolean(s.voice?.continuous_listening);
+    const activeSttPath = s.voice?.stt_model_path || statusData.voice?.stt_model_path || "data/models/whisper/ggml-base.en.bin";
+    const prevSttPath = s.voice?.stt_previous_model_path || statusData.voice?.stt_previous_model_path || "data/models/whisper/ggml-tiny.en.bin";
+    if (el.setSttModelPath) el.setSttModelPath.value = activeSttPath;
+    populateSttModelSelect(statusData.voice?.available_stt_models || [], activeSttPath, prevSttPath);
     el.setTtsVoicePath.value = s.voice?.tts_voice_path || "";
     el.setSpeechSpeed.value = s.voice?.speech_speed ?? 1.0;
     el.valSpeechSpeed.textContent = `${Number(el.setSpeechSpeed.value).toFixed(2)}x`;
@@ -2664,6 +2684,41 @@
       .join("");
   }
 
+  function populateSttModelSelect(models, activePath, prevPath) {
+    if (!el.setSttModelSelect) return;
+    el.setSttModelSelect.innerHTML = "";
+    const list = Array.isArray(models) && models.length > 0
+      ? models
+      : [
+          { path: "data/models/whisper/ggml-base.en.bin", filename: "ggml-base.en.bin", label: "ggml-base.en.bin (~142 MB)", installed: false },
+          { path: "data/models/whisper/ggml-tiny.en.bin", filename: "ggml-tiny.en.bin", label: "ggml-tiny.en.bin (~75 MB)", installed: false },
+        ];
+    let matched = false;
+    for (const m of list) {
+      const opt = document.createElement("option");
+      opt.value = m.path;
+      const statusTag = m.installed ? (m.size_mb ? ` [Installed · ${m.size_mb} MB]` : " [Installed]") : " [Not found]";
+      opt.textContent = `${m.label || m.filename}${statusTag}`;
+      if (m.path === activePath) {
+        opt.selected = true;
+        matched = true;
+      }
+      el.setSttModelSelect.appendChild(opt);
+    }
+    if (!matched && activePath) {
+      const custom = document.createElement("option");
+      custom.value = activePath;
+      custom.textContent = `${activePath} [Custom]`;
+      custom.selected = true;
+      el.setSttModelSelect.appendChild(custom);
+    }
+    if (el.btnToggleSttModel) {
+      const prevName = (prevPath || "ggml-tiny.en.bin").split(/[\\/]/).pop();
+      el.btnToggleSttModel.textContent = `Switch to ${prevName}`;
+      el.btnToggleSttModel.dataset.prevPath = prevPath || "data/models/whisper/ggml-tiny.en.bin";
+    }
+  }
+
   function populateDeviceSelect(selectEl, devices, selectedIdx) {
     selectEl.innerHTML = '<option value="">System default</option>';
     for (const dev of devices) {
@@ -2722,6 +2777,13 @@
         continuous_listening: el.setContinuousListening.checked,
         input_device_index: el.setMicDevice.value === "" ? null : parseInt(el.setMicDevice.value, 10),
         output_device_index: el.setSpeakerDevice.value === "" ? null : parseInt(el.setSpeakerDevice.value, 10),
+        stt_model_path: (el.setSttModelPath?.value || el.setSttModelSelect?.value || "").trim(),
+        stt_previous_model_path: (() => {
+          const prevSaved = state.settings?.voice?.stt_model_path || "";
+          const nextPath = (el.setSttModelPath?.value || el.setSttModelSelect?.value || "").trim();
+          if (prevSaved && nextPath && prevSaved !== nextPath) return prevSaved;
+          return state.settings?.voice?.stt_previous_model_path || "data/models/whisper/ggml-tiny.en.bin";
+        })(),
         tts_voice_path: el.setTtsVoicePath.value.trim(),
         speech_speed: parseFloat(el.setSpeechSpeed.value),
       },
@@ -2876,6 +2938,28 @@
       el.valMaxCtx.textContent = String(el.setMaxCtx.value);
     };
     el.btnSaveSettings.onclick = () => saveSettings();
+    if (el.setSttModelSelect && el.setSttModelPath) {
+      el.setSttModelSelect.onchange = () => {
+        el.setSttModelPath.value = el.setSttModelSelect.value;
+      };
+    }
+    if (el.btnToggleSttModel) {
+      el.btnToggleSttModel.onclick = async () => {
+        const currentPath = (el.setSttModelPath?.value || state.settings?.voice?.stt_model_path || "").trim();
+        let targetPath = (el.btnToggleSttModel.dataset.prevPath || state.settings?.voice?.stt_previous_model_path || "").trim();
+        if (!targetPath || targetPath === currentPath) {
+          targetPath = currentPath.includes("base.en")
+            ? "data/models/whisper/ggml-tiny.en.bin"
+            : "data/models/whisper/ggml-base.en.bin";
+        }
+        if (el.setSttModelPath) el.setSttModelPath.value = targetPath;
+        if (el.setSttModelSelect) el.setSttModelSelect.value = targetPath;
+        await saveSettings();
+        await loadSettingsView();
+        const swappedName = targetPath.split(/[\\/]/).pop();
+        showSettingsNotice(`Switched Whisper STT model to ${swappedName}.`);
+      };
+    }
     el.btnRefreshModels.onclick = async () => {
       await apiJson("/api/models/refresh", { method: "POST" });
       await loadSettingsView();

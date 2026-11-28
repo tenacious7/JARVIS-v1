@@ -167,6 +167,44 @@ _OPEN_WEBSITE_RE = re.compile(
     re.I,
 )
 
+# Deterministic utility & reference-repository tool patterns (OpenJarvis & Friday)
+_CALC_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:calculate|compute|evaluate|math|what\s+is|what's)\s+([0-9(][0-9a-zA-Z\s.+\-*/%^×÷(),]+)\s*\??\s*$",
+    re.I,
+)
+_WEATHER_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:what(?:'s|\s+is)\s+the\s+weather|weather(?:\s+forecast)?|check\s+(?:the\s+)?weather)\s+(?:in|for|at)\s+([a-zA-Z][a-zA-Z\s,.-]{1,60})\s*\??\s*$",
+    re.I,
+)
+_WORLD_NEWS_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:(?:get|give\s+me|show|tell\s+me|check)\s+(?:the\s+)?)?(?:latest\s+|top\s+)?(?:(world|tech|technology|science|business|india)\s+)?(?:world\s+)?(?:news|headlines)(?:\s+(?:about|on)\s+([a-zA-Z0-9\s-]{2,40}))?\s*[.!?]?\s*$",
+    re.I,
+)
+_OPEN_WORLD_MONITOR_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:open|launch|show)\s+(?:the\s+)?world\s*monitor(?:\s+dashboard)?\s*[.!?]?\s*$",
+    re.I,
+)
+_CONVERT_UNITS_RE = re.compile(
+    r"^\s*(?:please\s+)?convert\s+(-?\d+(?:\.\d+)?)\s*°?\s*([a-zA-Z]+)\s+(?:to|in|into)\s+°?\s*([a-zA-Z]+)\s*\??\s*$",
+    re.I,
+)
+_NOTE_ADD_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:add|save|take|create)\s+(?:a\s+)?(?:quick\s+)?note\s*[:,-]?\s+(.+?)\s*$",
+    re.I,
+)
+_NOTE_LIST_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:show|list|read|view|get)\s+(?:my\s+)?(?:saved\s+)?notes?\s*[.!?]?\s*$",
+    re.I,
+)
+_NOTE_DELETE_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:delete|remove)\s+note\s+#?(\d+)\s*[.!?]?\s*$",
+    re.I,
+)
+_CLIPBOARD_READ_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:read|show|check|what(?:'s|\s+is)\s+(?:on|in))\s+(?:my\s+)?clipboard\s*\??\s*$",
+    re.I,
+)
+
 
 class IntentRouter:
     """Routes user text to slash commands, deterministic desktop/Spotify tools, clarifications, or LLM chat."""
@@ -508,6 +546,97 @@ class IntentRouter:
                     tool_name="open_website",
                     tool_args={"url": normalized},
                 )
+
+        # ---- Reference Repo & Local Utility Tools (OpenJarvis + Friday) ----
+        if _OPEN_WORLD_MONITOR_RE.match(text):
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="open_world_monitor",
+                tool_args={},
+            )
+
+        m_wx = _WEATHER_RE.match(text)
+        if m_wx:
+            loc = m_wx.group(1).strip().rstrip("?.!")
+            if loc:
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="get_weather",
+                    tool_args={"location": loc},
+                )
+
+        m_news = _WORLD_NEWS_RE.match(text)
+        if m_news:
+            topic = (m_news.group(2) or m_news.group(1) or "world").strip().lower()
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="get_world_news",
+                tool_args={"topic": topic, "limit": 5},
+            )
+
+        m_conv = _CONVERT_UNITS_RE.match(text)
+        if m_conv:
+            try:
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="convert_units",
+                    tool_args={
+                        "value": float(m_conv.group(1)),
+                        "from_unit": m_conv.group(2).strip(),
+                        "to_unit": m_conv.group(3).strip(),
+                    },
+                )
+            except ValueError:
+                pass
+
+        m_calc = _CALC_RE.match(text)
+        if m_calc:
+            expr = m_calc.group(1).strip()
+            if any(op in expr for op in ("+", "-", "*", "/", "%", "^", "×", "÷", "(")):
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="calculator",
+                    tool_args={"expression": expr},
+                )
+
+        m_note_add = _NOTE_ADD_RE.match(text)
+        if m_note_add:
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="manage_notes",
+                tool_args={"action": "add", "text": m_note_add.group(1).strip()},
+            )
+
+        if _NOTE_LIST_RE.match(text):
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="manage_notes",
+                tool_args={"action": "list"},
+            )
+
+        m_note_del = _NOTE_DELETE_RE.match(text)
+        if m_note_del:
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="manage_notes",
+                tool_args={"action": "delete", "note_id": int(m_note_del.group(1))},
+            )
+
+        if _CLIPBOARD_READ_RE.match(text):
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="clipboard_tool",
+                tool_args={"action": "read"},
+            )
 
         m_app = _OPEN_APP_RE.match(text)
         if m_app:

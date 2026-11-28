@@ -57,6 +57,8 @@ _DEFAULT_RISK_BY_TOOL: dict[str, RiskLevel] = {
     "browser_open_url": RiskLevel.LOW,
     "media_control": RiskLevel.LOW,
     "spotify_control": RiskLevel.LOW,
+    "open_world_monitor": RiskLevel.LOW,
+    "clipboard_tool": RiskLevel.LOW,
     "open_folder": RiskLevel.MEDIUM,
     "open_file": RiskLevel.MEDIUM,
     "create_text_file": RiskLevel.MEDIUM,
@@ -128,8 +130,10 @@ class PermissionManager:
             return RiskLevel.HIGH
         if tool_name == "delete_file":
             return RiskLevel.HIGH
-        # Read-only Spotify status lookup does not modify state
+        # Read-only Spotify status or clipboard read does not modify state
         if tool_name == "spotify_control" and str(args.get("action") or "").lower() == "status":
+            return RiskLevel.READ_ONLY
+        if tool_name == "clipboard_tool" and str(args.get("action") or "read").lower() == "read":
             return RiskLevel.READ_ONLY
 
         return self._risk_levels.get(tool_name, RiskLevel.HIGH)

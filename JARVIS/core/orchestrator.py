@@ -981,8 +981,9 @@ class JarvisOrchestrator:
                                     streamed_live = True
                                     yield {"type": "token", "delta": joined_so_far}
                         else:
-                            # Stop streaming tokens if model suddenly starts an inline <tool_call>
-                            if "<tool_call" in chunk.delta:
+                            # Stop streaming tokens if model suddenly starts an inline <tool_call> or fenced JSON tool block
+                            tail_check = "".join(step_buffer[-4:]).lower()
+                            if "<tool_call" in tail_check or "```json" in tail_check or '{"tool"' in tail_check:
                                 detected_tool_prefix = True
                             elif not detected_tool_prefix:
                                 yield {"type": "token", "delta": chunk.delta}
@@ -1527,6 +1528,20 @@ class JarvisOrchestrator:
             return "Inspecting top processes"
         if tool_name == "stop_process":
             return f"Closing {tool_args.get('process_name') or 'process'}"
+        if tool_name == "calculator":
+            return f"Calculating {str(tool_args.get('expression') or '')[:32]}".strip()
+        if tool_name == "get_weather":
+            return f"Checking weather for {tool_args.get('location') or 'location'}"
+        if tool_name == "get_world_news":
+            return f"Fetching {tool_args.get('topic') or 'world'} news"
+        if tool_name == "open_world_monitor":
+            return "Opening World Monitor"
+        if tool_name == "convert_units":
+            return f"Converting {tool_args.get('from_unit', '')} to {tool_args.get('to_unit', '')}".strip()
+        if tool_name == "manage_notes":
+            return f"Notes ({tool_args.get('action') or 'list'})"
+        if tool_name == "clipboard_tool":
+            return "Reading clipboard" if str(tool_args.get("action") or "read").lower() == "read" else "Copying to clipboard"
         return f"Using {tool_name.replace('_', ' ')}"
 
     @staticmethod
@@ -1616,6 +1631,10 @@ class JarvisOrchestrator:
             return f"Move '{arguments.get('path')}' to '{arguments.get('destination_path')}'."
         if tool_name == "create_text_file":
             return f"Create text file '{arguments.get('path')}'."
+        if tool_name == "open_world_monitor":
+            return "Open the World Monitor dashboard in your default browser."
+        if tool_name == "clipboard_tool":
+            return "Copy the requested text to your system clipboard."
         return f"Execute guarded tool '{tool_name}' with arguments {arguments}."
 
     def _handle_voice_transcript(self, transcript: str) -> str:

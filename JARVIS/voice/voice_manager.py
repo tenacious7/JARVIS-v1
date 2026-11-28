@@ -129,6 +129,10 @@ class VoiceManager:
             self.tts.enabled = bool(voice_settings["tts_enabled"])
         if "stt_enabled" in voice_settings:
             self.stt.enabled = bool(voice_settings["stt_enabled"])
+        if "stt_previous_model_path" in voice_settings and voice_settings["stt_previous_model_path"]:
+            self.stt.set_previous_model_path(str(voice_settings["stt_previous_model_path"]))
+        if "stt_model_path" in voice_settings and voice_settings["stt_model_path"]:
+            self.stt.set_model_path(str(voice_settings["stt_model_path"]))
         if "tts_voice_path" in voice_settings and voice_settings["tts_voice_path"]:
             self.tts.set_voice_model_path(str(voice_settings["tts_voice_path"]))
         if "speech_speed" in voice_settings:
@@ -309,6 +313,9 @@ class VoiceManager:
             "tts_warmed_up": self.tts.is_warmed_up,
             "wake_phrase": self.wake_phrase,
             "speech_speed": self.tts.speech_speed,
+            "stt_model_path": self.stt._to_display_path(self.stt.model_path),
+            "stt_previous_model_path": self.stt._to_display_path(self.stt.previous_model_path),
+            "available_stt_models": self.stt.list_local_models(),
             "tts_voice_path": str(self.tts.voice_model_path) if self.tts.voice_model_path else "",
             "available_local_voices": self.tts.list_local_voices(),
             "summary": self.short_status_label(),

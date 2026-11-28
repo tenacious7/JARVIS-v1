@@ -166,6 +166,25 @@ def merge_transcript_segments(segments: list[str]) -> str:
     return _WS_RE.sub(" ", " ".join(cleaned_parts)).strip()
 
 
+PRESET_WHISPER_MODELS: tuple[dict[str, str], ...] = (
+    {
+        "path": "data/models/whisper/ggml-base.en.bin",
+        "filename": "ggml-base.en.bin",
+        "label": "ggml-base.en.bin (~142 MB · balanced accuracy)",
+    },
+    {
+        "path": "data/models/whisper/ggml-tiny.en.bin",
+        "filename": "ggml-tiny.en.bin",
+        "label": "ggml-tiny.en.bin (~75 MB · fastest)",
+    },
+    {
+        "path": "data/models/whisper/ggml-small.en.bin",
+        "filename": "ggml-small.en.bin",
+        "label": "ggml-small.en.bin (~466 MB · high accuracy)",
+    },
+)
+
+
 class WhisperCppSTT:
     """Offline Speech-to-Text adapter targeting local whisper.cpp (MIT)."""
 
@@ -195,9 +214,9 @@ class WhisperCppSTT:
         )
 
         raw_model = str(config.get("model_path", "")).strip()
-        self.model_path: Path | None = (
-            (project_root / raw_model).resolve() if raw_model else None
-        )
+        self.model_path: Path | None = self._resolve_model_path(raw_model) if raw_model else None
+        raw_prev = str(config.get("previous_model_path", "data/models/whisper/ggml-tiny.en.bin")).strip()
+        self.previous_model_path: Path | None = self._resolve_model_path(raw_prev) if raw_prev else None
 
         self._lock = threading.Lock()
         self._server_proc: subprocess.Popen[bytes] | None = None
@@ -205,6 +224,104 @@ class WhisperCppSTT:
         self._http_client: Any = (
             httpx.Client(timeout=45.0) if httpx is not None else None
         )
+
+    def _resolve_model_path(self, raw_path: str) -> Path:
+        candidate = Path(raw_path.strip())
+        return candidate.resolve() if candidate.is_absolute() else (self.project_root / candidate).resolve()
+
+    def _to_display_path(self, path: Path | None) -> str:
+        if path is None:
+            return ""
+        try:
+            return path.resolve().relative_to(self.project_root.resolve()).as_posix()
+        except ValueError:
+            return str(path)
+
+    def _stop_managed_server_locked(self) -> None:
+        if self._server_proc is not None:
+            try:
+                self._server_proc.terminate()
+                self._server_proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    self._server_proc.kill()
+                except Exception:
+                    pass
+            self._server_proc = None
+        if not self.server_url:
+            self._active_server_url = None
+
+    def set_model_path(self, model_path: str) -> None:
+        """Switch active GGML Whisper model at runtime and restart any warm whisper-server."""
+        cleaned = model_path.strip()
+        with self._lock:
+            new_path = self._resolve_model_path(cleaned) if cleaned else None
+            if new_path != self.model_path:
+                if self.model_path is not None and new_path is not None:
+                    self.previous_model_path = self.model_path
+                self.model_path = new_path
+                self._stop_managed_server_locked()
+
+    def set_previous_model_path(self, model_path: str) -> None:
+        cleaned = model_path.strip()
+        with self._lock:
+            self.previous_model_path = self._resolve_model_path(cleaned) if cleaned else None
+
+    def list_local_models(self) -> list[dict[str, Any]]:
+        """Return locally installed Whisper .bin models plus recommended presets for Settings switching."""
+        entries_by_path: dict[str, dict[str, Any]] = {}
+        active_rel = self._to_display_path(self.model_path)
+
+        # 1. Include recommended presets first (ensuring ggml-base.en.bin & ggml-tiny.en.bin are always selectable)
+        for preset in PRESET_WHISPER_MODELS:
+            rel = preset["path"]
+            abs_p = self._resolve_model_path(rel)
+            installed = abs_p.exists() and abs_p.is_file()
+            size_mb = round(abs_p.stat().st_size / (1024 * 1024), 1) if installed else None
+            entries_by_path[rel] = {
+                "path": rel,
+                "filename": preset["filename"],
+                "label": preset["label"],
+                "installed": installed,
+                "size_mb": size_mb,
+                "active": rel == active_rel,
+            }
+
+        # 2. Scan data/models/whisper/*.bin for any other user-downloaded GGML models
+        whisper_dir = self.project_root / "data" / "models" / "whisper"
+        if whisper_dir.exists():
+            for bin_file in sorted(whisper_dir.glob("*.bin")):
+                rel = self._to_display_path(bin_file)
+                size_mb = round(bin_file.stat().st_size / (1024 * 1024), 1)
+                if rel in entries_by_path:
+                    entries_by_path[rel]["installed"] = True
+                    entries_by_path[rel]["size_mb"] = size_mb
+                    entries_by_path[rel]["active"] = rel == active_rel
+                else:
+                    entries_by_path[rel] = {
+                        "path": rel,
+                        "filename": bin_file.name,
+                        "label": f"{bin_file.name} ({size_mb} MB)",
+                        "installed": True,
+                        "size_mb": size_mb,
+                        "active": rel == active_rel,
+                    }
+
+        # 3. Ensure currently configured custom model path is represented
+        if active_rel and active_rel not in entries_by_path:
+            installed = self.model_path is not None and self.model_path.exists()
+            size_mb = round(self.model_path.stat().st_size / (1024 * 1024), 1) if (installed and self.model_path) else None
+            fname = self.model_path.name if self.model_path else active_rel
+            entries_by_path[active_rel] = {
+                "path": active_rel,
+                "filename": fname,
+                "label": f"{fname}" + (f" ({size_mb} MB)" if size_mb else ""),
+                "installed": installed,
+                "size_mb": size_mb,
+                "active": True,
+            }
+
+        return list(entries_by_path.values())
 
     @staticmethod
     def _discover_whisper_binary() -> Path | None:
