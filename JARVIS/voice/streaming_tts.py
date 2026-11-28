@@ -68,6 +68,8 @@ class SentenceStreamBuffer:
     def __init__(self) -> None:
         self._buf: str = ""
         self._in_code_fence: bool = False
+        self._in_tool_call: bool = False
+        self._fence_lang_checked: bool = False
         self._code_notice_emitted: bool = False
         self._emitted_count: int = 0
 
@@ -83,7 +85,29 @@ class SentenceStreamBuffer:
         self._buf += delta
         out: list[str] = []
 
-        # Strip fenced code blocks incrementally so code is never spoken aloud
+        # Suppress <tool_call>...</tool_call> blocks completely during streaming
+        while True:
+            if self._in_tool_call:
+                end_idx = self._buf.find("</tool_call>")
+                if end_idx == -1:
+                    if len(self._buf) > 12:
+                        self._buf = self._buf[-12:]
+                    return out
+                self._buf = self._buf[end_idx + len("</tool_call>") :]
+                self._in_tool_call = False
+                continue
+
+            start_tc = self._buf.find("<tool_call")
+            if start_tc != -1:
+                before = self._buf[:start_tc]
+                if before.strip():
+                    out.extend(self._extract_sentences(before, force_all=True))
+                self._buf = self._buf[start_tc:]
+                self._in_tool_call = True
+                continue
+            break
+
+        # Strip fenced code blocks incrementally so code and 'json' markers are never spoken aloud
         while "```" in self._buf:
             idx = self._buf.find("```")
             before = self._buf[:idx]
@@ -92,19 +116,35 @@ class SentenceStreamBuffer:
                 if before.strip():
                     out.extend(self._extract_sentences(before, force_all=True))
                 self._in_code_fence = True
-                if not self._code_notice_emitted:
-                    out.append("I have included a code snippet in the chat.")
-                    self._emitted_count += 1
-                    self._code_notice_emitted = True
+                self._fence_lang_checked = False
                 self._buf = after
+                if "\n" in self._buf or "```" in self._buf:
+                    first_line = self._buf.split("\n", 1)[0].split("```", 1)[0].strip().lower()
+                    self._fence_lang_checked = True
+                    if first_line not in ("json", "yaml", "yml", "xml", "toml") and not self._code_notice_emitted:
+                        out.append("I have included a code snippet in the chat.")
+                        self._emitted_count += 1
+                        self._code_notice_emitted = True
             else:
                 self._in_code_fence = False
+                self._fence_lang_checked = False
                 self._buf = after
 
         if self._in_code_fence:
-            # Discard raw code tokens safely while inside a fenced block
+            if not self._fence_lang_checked and ("\n" in self._buf or len(self._buf) >= 12):
+                first_line = self._buf.split("\n", 1)[0].strip().lower()
+                self._fence_lang_checked = True
+                if first_line not in ("json", "yaml", "yml", "xml", "toml") and not self._code_notice_emitted:
+                    out.append("I have included a code snippet in the chat.")
+                    self._emitted_count += 1
+                    self._code_notice_emitted = True
+            # Discard raw code tokens safely while keeping tail for closing fence detection
             if len(self._buf) > 4:
                 self._buf = self._buf[-4:]
+            return out
+
+        # Hold back trailing partial fence (` or ``) or partial <tool_call tag until next delta
+        if self._buf.endswith("`") or re.search(r"<[a-z_]{0,9}$", self._buf, re.I):
             return out
 
         out.extend(self._extract_sentences(self._buf, force_all=False))
@@ -112,9 +152,11 @@ class SentenceStreamBuffer:
 
     def flush(self) -> list[str]:
         """Flush any remaining buffered text when the LLM stream completes."""
-        if self._in_code_fence:
+        if self._in_code_fence or self._in_tool_call:
             self._buf = ""
             self._in_code_fence = False
+            self._in_tool_call = False
+            self._fence_lang_checked = False
             return []
         remaining = self._buf
         self._buf = ""
@@ -123,6 +165,8 @@ class SentenceStreamBuffer:
     def reset(self) -> None:
         self._buf = ""
         self._in_code_fence = False
+        self._in_tool_call = False
+        self._fence_lang_checked = False
         self._code_notice_emitted = False
         self._emitted_count = 0
 

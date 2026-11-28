@@ -115,3 +115,36 @@ class PipecatLocalPipeline:
             PipelineStageSpec("tts", self._tts.engine, True, self._tts.get_status().ready),
             PipelineStageSpec("output", "AudioManager (speaker)", True, audio_ok),
         ]
+
+
+class RealtimeVoiceTurnState:
+    """Pipecat-inspired local full-duplex turn-taking state tracker with barge-in support.
+
+    States: idle -> listening -> user_speaking -> transcribing -> thinking -> speaking -> listening
+    """
+
+    VALID_STATES = frozenset(
+        {"idle", "listening", "user_speaking", "transcribing", "thinking", "speaking"}
+    )
+
+    def __init__(self, allow_interruptions: bool = True) -> None:
+        self.allow_interruptions = bool(allow_interruptions)
+        self.state: str = "idle"
+        self.interruption_count: int = 0
+
+    def transition(self, new_state: str) -> str:
+        if new_state not in self.VALID_STATES:
+            raise ValueError(f"Invalid voice turn state: {new_state}")
+        self.state = new_state
+        return self.state
+
+    def handle_user_speech_detected(self) -> bool:
+        """Return True if an active assistant speaking/thinking turn should be interrupted (barge-in)."""
+        if self.state in ("speaking", "thinking") and self.allow_interruptions:
+            self.interruption_count += 1
+            self.state = "user_speaking"
+            return True
+        if self.state == "listening":
+            self.state = "user_speaking"
+        return False
+

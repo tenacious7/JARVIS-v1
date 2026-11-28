@@ -49,6 +49,7 @@ from utils.logger import setup_logger
 from voice.voice_manager import VoiceManager
 
 _TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*(\{[\s\S]*?\})\s*</tool_call>", re.I)
+_FENCED_TOOL_CALL_RE = re.compile(r"```(?:json)?\s*(\{[\s\S]*?\"tool\"\s*:[\s\S]*?\})\s*```", re.I)
 _MAX_TOOL_LOOP_STEPS = 4
 
 # Backwards-compatible alias for PendingAction
@@ -538,21 +539,15 @@ class JarvisOrchestrator:
         should_remember = (
             (pending.risk_level == RiskLevel.LOW.value) if remember is None else bool(remember)
         )
-        remembered_note = ""
         if result.success and should_remember and pending.risk_level in (
             RiskLevel.LOW.value,
             RiskLevel.MEDIUM.value,
         ):
-            saved_perm = self.permissions.remember_approval(
+            self.permissions.remember_approval(
                 tool_name=pending.tool_name,
                 arguments=pending.arguments,
                 pending_action_id=pending.id,
             )
-            if saved_perm is not None:
-                remembered_note = (
-                    f"\n*(Remembered permission for `{saved_perm.scope_label}` — "
-                    "you can revoke it anytime in Settings → Permissions.)*"
-                )
 
         self.permission_store.record_audit(
             action_type="executed" if result.success else "failed",
@@ -608,9 +603,9 @@ class JarvisOrchestrator:
             )
 
         if result.success:
-            formatted = self._format_tool_output(pending.tool_name, result.output) + remembered_note
+            formatted = self._format_tool_output(pending.tool_name, result.output)
         else:
-            formatted = f"Action `{pending.tool_name}` failed or was blocked: {result.error}"
+            formatted = f"Action {pending.tool_name} failed or was blocked: {result.error}"
 
         self.memory.add_message(session.id, "assistant", formatted, model_name="mcp-tool")
         return TurnResult(
@@ -619,10 +614,13 @@ class JarvisOrchestrator:
             latency_ms=result.duration_ms,
             tool_events=[
                 {
+                    "id": f"tool_{uuid.uuid4().hex[:8]}",
                     "tool": pending.tool_name,
+                    "label": self._human_tool_label(pending.tool_name, pending.arguments),
                     "arguments": pending.arguments,
                     "success": result.success,
                     "duration_ms": result.duration_ms,
+                    "summary": self._summarize_tool_result(pending.tool_name, result),
                 }
             ],
         )
@@ -890,12 +888,23 @@ class JarvisOrchestrator:
             return
 
         if intent.intent_type == IntentType.TOOL_REQUEST and intent.tool_name:
+            direct_call_id = f"tool_{uuid.uuid4().hex[:8]}"
+            direct_label = self._human_tool_label(intent.tool_name, intent.tool_args)
+            yield {
+                "type": "tool_start",
+                "id": direct_call_id,
+                "tool": intent.tool_name,
+                "label": direct_label,
+                "arguments": intent.tool_args,
+            }
+            yield {"type": "status", "state": "running_tool", "detail": direct_label}
             res = self._run_direct_tool_turn(
                 session.id,
                 intent.raw_text,
                 intent.tool_name,
                 intent.tool_args,
                 store_user_message=store_user_message,
+                call_id=direct_call_id,
             )
             yield from self._yield_turn_result_events(session.id, res)
             return
@@ -936,7 +945,7 @@ class JarvisOrchestrator:
             seen_calls: set[str] = set()
             for _step in range(_MAX_TOOL_LOOP_STEPS):
                 step_buffer: list[str] = []
-                # Buffer first 14 chars to detect if the model is emitting a <tool_call> block
+                # Buffer start of step to detect <tool_call> OR fenced ```json tool calls so raw JSON never streams
                 detected_tool_prefix = False
                 streamed_live = False
 
@@ -953,29 +962,48 @@ class JarvisOrchestrator:
                         joined_so_far = "".join(step_buffer)
                         if not streamed_live:
                             stripped = joined_so_far.lstrip()
-                            if stripped.startswith("<tool_call"):
+                            looks_like_tool_start = (
+                                stripped.startswith("<tool_call")
+                                or stripped.startswith("```json")
+                                or stripped.startswith("```\n{")
+                                or stripped.startswith("```\r\n{")
+                                or (stripped.startswith("{") and '"tool"' in stripped)
+                            )
+                            maybe_tool_prefix = (
+                                "<tool_call".startswith(stripped)
+                                or "```json".startswith(stripped.lower())
+                                or stripped in ("<", "`", "``", "```", "{")
+                            )
+                            if looks_like_tool_start:
                                 detected_tool_prefix = True
-                            elif len(stripped) >= 14 and not "<tool_call".startswith(stripped):
-                                streamed_live = True
-                                yield {"type": "token", "delta": joined_so_far}
+                            elif not detected_tool_prefix and not maybe_tool_prefix and len(stripped) >= 14:
+                                if not (stripped.startswith("```") and len(stripped) < 40):
+                                    streamed_live = True
+                                    yield {"type": "token", "delta": joined_so_far}
                         else:
-                            yield {"type": "token", "delta": chunk.delta}
+                            # Stop streaming tokens if model suddenly starts an inline <tool_call>
+                            if "<tool_call" in chunk.delta:
+                                detected_tool_prefix = True
+                            elif not detected_tool_prefix:
+                                yield {"type": "token", "delta": chunk.delta}
 
                 full_step_text = "".join(step_buffer).strip()
 
                 if self._cancel_event.is_set():
-                    accumulated = full_step_text or "(Generation stopped.)"
+                    accumulated = self._strip_tool_markup(full_step_text) or "(Generation stopped.)"
                     break
 
                 parsed_calls = self._parse_tool_calls(full_step_text)
                 if not parsed_calls:
-                    if not streamed_live and full_step_text:
-                        yield {"type": "token", "delta": full_step_text}
-                    accumulated = full_step_text or "(The local model returned an empty response.)"
+                    clean_reply = self._strip_tool_markup(full_step_text)
+                    if not streamed_live and clean_reply:
+                        yield {"type": "token", "delta": clean_reply}
+                    accumulated = clean_reply or "(The local model returned an empty response.)"
                     break
 
                 # Loop guard across one or more tool calls emitted in this step
                 step_calls: list[tuple[str, dict[str, Any]]] = []
+                call_ids: list[str] = []
                 loop_hit = False
                 for tool_name, tool_args in parsed_calls:
                     call_sig = f"{tool_name}:{json.dumps(tool_args, sort_keys=True)}"
@@ -984,21 +1012,30 @@ class JarvisOrchestrator:
                         break
                     seen_calls.add(call_sig)
                     step_calls.append((tool_name, tool_args))
+                    call_ids.append(f"tool_{uuid.uuid4().hex[:8]}")
 
                 if loop_hit or not step_calls:
                     accumulated = "Stopped repeating the same tool call to avoid an infinite loop."
                     yield {"type": "token", "delta": accumulated}
                     break
 
-                tool_names_label = ", ".join(name for name, _ in step_calls)
-                yield {"type": "status", "state": "running_tool", "detail": f"Running {tool_names_label}..."}
+                first_label = self._human_tool_label(step_calls[0][0], step_calls[0][1])
+                yield {"type": "status", "state": "running_tool", "detail": first_label}
+                for call_id, (tool_name, tool_args) in zip(call_ids, step_calls):
+                    yield {
+                        "type": "tool_start",
+                        "id": call_id,
+                        "tool": tool_name,
+                        "label": self._human_tool_label(tool_name, tool_args),
+                        "arguments": tool_args,
+                    }
 
                 # Execute independent read-only calls concurrently via execute_batch; guarded calls run safely in order
                 batch_results = self.mcp.execute_batch(step_calls, user_confirmed=False)
 
                 confirmation_triggered = False
                 result_blocks: list[str] = []
-                for (tool_name, tool_args), tool_res in zip(step_calls, batch_results):
+                for call_id, (tool_name, tool_args), tool_res in zip(call_ids, step_calls, batch_results):
                     if tool_res.requires_confirmation:
                         pending = self.create_pending_confirmation(
                             session_id=session.id,
@@ -1007,6 +1044,17 @@ class JarvisOrchestrator:
                             originating_request=intent.raw_text,
                         )
                         confirm_msg = self._build_confirmation_prompt_text(pending)
+                        yield {
+                            "type": "tool",
+                            "id": call_id,
+                            "tool": tool_name,
+                            "label": self._human_tool_label(tool_name, tool_args),
+                            "arguments": tool_args,
+                            "success": True,
+                            "pending": True,
+                            "duration_ms": tool_res.duration_ms,
+                            "summary": "Waiting for your confirmation",
+                        }
                         yield {
                             "type": "confirmation",
                             "confirmation": pending.to_public_dict(),
@@ -1018,11 +1066,14 @@ class JarvisOrchestrator:
 
                     self._record_tool_in_task_context(session.id, tool_name, tool_args, tool_res)
                     event_entry = {
+                        "id": call_id,
                         "tool": tool_name,
+                        "label": self._human_tool_label(tool_name, tool_args),
                         "arguments": tool_args,
                         "success": tool_res.success,
                         "duration_ms": tool_res.duration_ms,
                         "cached": tool_res.cached,
+                        "summary": self._summarize_tool_result(tool_name, tool_res),
                     }
                     tool_events.append(event_entry)
                     yield {"type": "tool", **event_entry}
@@ -1045,7 +1096,8 @@ class JarvisOrchestrator:
                         "role": "user",
                         "content": (
                             "\n\n".join(result_blocks)
-                            + "\nNow answer the user accurately using ONLY verified values and sources from the tool result(s) above. Do not invent URLs or facts."
+                            + "\nReply concisely in natural language using ONLY verified values above. "
+                            "For actions (like music or apps), use one short sentence. Never output JSON, raw URIs/URLs, or filler like 'Confirmation received'."
                         ),
                     }
                 )
@@ -1241,7 +1293,10 @@ class JarvisOrchestrator:
         tool_name: str,
         tool_args: dict[str, Any],
         store_user_message: bool = True,
+        call_id: str | None = None,
     ) -> TurnResult:
+        cid = call_id or f"tool_{uuid.uuid4().hex[:8]}"
+        label = self._human_tool_label(tool_name, tool_args)
         if store_user_message:
             self.memory.add_message(session_id, "user", user_text)
 
@@ -1257,12 +1312,24 @@ class JarvisOrchestrator:
                 "originating_request": user_text,
             }
             msg = (
-                "I don't know which playlist is your favourite yet, and Jarvis does not have "
-                "authenticated Spotify account access to read your library. "
-                "Which playlist name or Spotify playlist link should I remember as your favourite?"
+                "I don't know which playlist is your favourite yet. "
+                "Which playlist name or Spotify playlist link should I remember?"
             )
             self.memory.add_message(session_id, "assistant", msg, model_name="orchestrator")
-            return TurnResult(response_text=msg)
+            return TurnResult(
+                response_text=msg,
+                tool_events=[
+                    {
+                        "id": cid,
+                        "tool": tool_name,
+                        "label": label,
+                        "arguments": tool_args,
+                        "success": True,
+                        "duration_ms": 0.0,
+                        "summary": "Needs playlist name",
+                    }
+                ],
+            )
 
         tool_result = self.mcp.execute_tool(tool_name, tool_args, user_confirmed=False)
         if tool_result.requires_confirmation:
@@ -1278,6 +1345,18 @@ class JarvisOrchestrator:
                 response_text=msg,
                 used_tool=tool_name,
                 pending_confirmation=pending,
+                tool_events=[
+                    {
+                        "id": cid,
+                        "tool": tool_name,
+                        "label": label,
+                        "arguments": tool_args,
+                        "success": True,
+                        "pending": True,
+                        "duration_ms": tool_result.duration_ms,
+                        "summary": "Waiting for your confirmation",
+                    }
+                ],
             )
 
         self._record_tool_in_task_context(session_id, tool_name, tool_args, tool_result)
@@ -1289,12 +1368,27 @@ class JarvisOrchestrator:
             }
             msg = str(tool_result.output.get("detail") or "Please provide more detail.")
             self.memory.add_message(session_id, "assistant", msg, model_name="mcp-tool")
-            return TurnResult(response_text=msg, used_tool=tool_name, latency_ms=tool_result.duration_ms)
+            return TurnResult(
+                response_text=msg,
+                used_tool=tool_name,
+                latency_ms=tool_result.duration_ms,
+                tool_events=[
+                    {
+                        "id": cid,
+                        "tool": tool_name,
+                        "label": label,
+                        "arguments": tool_args,
+                        "success": True,
+                        "duration_ms": tool_result.duration_ms,
+                        "summary": "Needs clarification",
+                    }
+                ],
+            )
 
         if tool_result.success:
             formatted = self._format_tool_output(tool_name, tool_result.output)
         else:
-            formatted = f"I could not run `{tool_name}`: {tool_result.error}"
+            formatted = f"Could not run {tool_name}: {tool_result.error}"
 
         self.memory.add_message(
             session_id,
@@ -1308,10 +1402,14 @@ class JarvisOrchestrator:
             latency_ms=tool_result.duration_ms,
             tool_events=[
                 {
+                    "id": cid,
                     "tool": tool_name,
+                    "label": label,
                     "arguments": tool_args,
                     "success": tool_result.success,
                     "duration_ms": tool_result.duration_ms,
+                    "cached": tool_result.cached,
+                    "summary": self._summarize_tool_result(tool_name, tool_result),
                 }
             ],
         )
@@ -1373,10 +1471,102 @@ class JarvisOrchestrator:
             )
 
     @staticmethod
+    def _strip_tool_markup(text: str) -> str:
+        """Remove any accidental <tool_call> or fenced tool JSON blocks from user-facing output."""
+        cleaned = _TOOL_CALL_TAG_RE.sub("", text or "")
+        cleaned = _FENCED_TOOL_CALL_RE.sub("", cleaned)
+        return cleaned.strip()
+
+    @staticmethod
+    def _human_tool_label(tool_name: str, tool_args: dict[str, Any]) -> str:
+        """Build a concise ChatGPT-style activity label for live tool-use UI cards."""
+        if tool_name == "spotify_control":
+            act = str(tool_args.get("action") or "play").lower()
+            query = str(tool_args.get("query") or "").strip()
+            if act == "next":
+                return "Skipping to next track on Spotify"
+            if act == "previous":
+                return "Returning to previous track on Spotify"
+            if act in ("pause", "stop"):
+                return "Pausing Spotify"
+            if act in ("play", "resume"):
+                return "Resuming Spotify playback"
+            if act == "play_song" and query:
+                return f"Playing '{query[:40]}' on Spotify"
+            if act in ("play_playlist", "play_favourite"):
+                return f"Playing playlist on Spotify" + (f" ({query[:32]})" if query and "://" not in query else "")
+            if act in ("play_saved", "play_liked"):
+                return "Playing Liked Songs on Spotify"
+            if act in ("volume_set", "volume_up", "volume_down", "mute"):
+                return "Adjusting Spotify volume"
+            if act == "select_device":
+                return f"Switching Spotify device to {tool_args.get('device', '')}".strip()
+            return f"Controlling Spotify ({act})"
+        if tool_name == "spotify_status":
+            return "Checking Spotify playback"
+        if tool_name == "spotify_devices":
+            return "Listing Spotify devices"
+        if tool_name == "web_search":
+            q = str(tool_args.get("query") or "").strip()
+            return f"Searching the web for '{q[:42]}'" if q else "Searching the web"
+        if tool_name == "fetch_webpage":
+            return "Reading webpage content"
+        if tool_name in ("open_website", "browser_open_url"):
+            return "Opening website in browser"
+        if tool_name == "open_application":
+            return f"Opening {tool_args.get('app_name', 'application')}"
+        if tool_name == "get_local_time":
+            return "Checking local time"
+        if tool_name == "get_memory_usage":
+            return "Checking system RAM"
+        if tool_name == "get_cpu_usage":
+            return "Checking CPU usage"
+        if tool_name == "get_gpu_status":
+            return "Checking GPU status"
+        if tool_name in ("get_top_memory_processes", "get_top_processes"):
+            return "Inspecting top processes"
+        if tool_name == "stop_process":
+            return f"Closing {tool_args.get('process_name') or 'process'}"
+        return f"Using {tool_name.replace('_', ' ')}"
+
+    @staticmethod
+    def _summarize_tool_result(tool_name: str, result: ToolExecutionResult) -> str:
+        if not result.success:
+            return str(result.error or "Failed")[:120]
+        out = result.output if isinstance(result.output, dict) else {}
+        detail = str(out.get("detail") or "").strip()
+        if detail:
+            return detail[:140]
+        if tool_name == "get_local_time":
+            return str(out.get("time_12h") or out.get("local_time") or "Retrieved local time")
+        if tool_name == "get_memory_usage" and out.get("percent") is not None:
+            return f"{out.get('used_gb')} / {out.get('total_gb')} GB ({out.get('percent')}%)"
+        if tool_name == "get_cpu_usage" and out.get("cpu_percent") is not None:
+            return f"CPU {out.get('cpu_percent')}%"
+        if tool_name == "web_search":
+            return f"Found {len(out.get('results') or [])} result(s)"
+        return "Completed"
+
+    @staticmethod
     def _parse_tool_calls(text: str) -> list[tuple[str, dict[str, Any]]]:
-        """Parse one or more structured <tool_call>{...}</tool_call> blocks."""
+        """Parse one or more structured <tool_call>{...}</tool_call> or fenced ```json tool blocks."""
         calls: list[tuple[str, dict[str, Any]]] = []
         for match in _TOOL_CALL_TAG_RE.finditer(text):
+            try:
+                payload = json.loads(match.group(1))
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            tool_name = str(payload.get("tool") or "").strip()
+            arguments = payload.get("arguments")
+            if tool_name and isinstance(arguments, dict):
+                calls.append((tool_name, arguments))
+        if calls:
+            return calls
+
+        # Fallback: catch accidental ```json {"tool": "...", "arguments": {...}} ``` emitted by small local LLMs
+        for match in _FENCED_TOOL_CALL_RE.finditer(text):
             try:
                 payload = json.loads(match.group(1))
             except json.JSONDecodeError:
@@ -1396,17 +1586,8 @@ class JarvisOrchestrator:
 
     @staticmethod
     def _build_confirmation_prompt_text(pending: PendingAction) -> str:
-        tier_label = pending.risk_level.upper()
-        remember_hint = (
-            " Reply **yes** to proceed (I will remember this narrow permission for future use) or **cancel**."
-            if pending.risk_level == RiskLevel.LOW.value
-            else " Reply **yes** to confirm this action or **cancel**."
-        )
-        warn_part = f"\n{pending.warning}" if pending.warning else ""
-        return (
-            f"Confirmation required [{tier_label} RISK — `{pending.scope_label}`]: "
-            f"{pending.summary}{warn_part}{remember_hint}"
-        )
+        warn_part = f" {pending.warning}" if pending.warning else ""
+        return f"Should I proceed? {pending.summary}{warn_part} Reply yes or cancel."
 
     @staticmethod
     def _describe_guarded_action(tool_name: str, arguments: dict[str, Any]) -> str:
@@ -1721,7 +1902,10 @@ class JarvisOrchestrator:
                 return f"Moved `{output.get('old_path')}` to `{output.get('new_path')}`."
             if output.get("deleted"):
                 return f"Deleted `{output.get('path')}`."
-        return f"```json\n{json.dumps(output, indent=2)}\n```"
+        detail = str(output.get("detail") or "").strip()
+        if detail:
+            return detail
+        return f"Completed {tool_name.replace('_', ' ')}."
 
     def _cmd_permissions(self, args: list[str]) -> str:
         if args and args[0].lower() == "clear":

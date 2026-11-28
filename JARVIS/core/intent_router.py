@@ -57,12 +57,16 @@ _CLOSE_REFERENCED_APP_RE = re.compile(
 )
 
 # Deterministic music / Spotify / media / volume routing
+_OPEN_MUSIC_AND_PREFIX_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?(?:spotify|music)(?:\s+app)?\s+and\s+(.+?)\s*$",
+    re.I,
+)
 _PLAY_GENERIC_MUSIC_RE = re.compile(
-    r"^\s*(?:please\s+)?play\s+(?:some\s+)?music(?:\s+please)?\s*[.!?]?\s*$",
+    r"^\s*(?:please\s+)?play(?:\s+(?:some|this|the))?\s+music(?:\s+please)?\s*[.!?]?\s*$",
     re.I,
 )
 _PLAY_SPOTIFY_GENERIC_RE = re.compile(
-    r"^\s*(?:please\s+)?play(?:\s+some)?\s+music\s+(?:on|in|with)\s+spotify\s*[.!?]?\s*$",
+    r"^\s*(?:please\s+)?play(?:\s+(?:some|this|the))?\s+music\s+(?:on|in|with)\s+spotify\s*[.!?]?\s*$|^\s*(?:please\s+)?play(?:\s+on)?\s+spotify\s*[.!?]?\s*$",
     re.I,
 )
 _PLAY_FAVOURITE_PLAYLIST_RE = re.compile(
@@ -102,7 +106,7 @@ _PLAY_ARTIST_RE = re.compile(
     re.I,
 )
 _PLAY_SPECIFIC_SONG_RE = re.compile(
-    r"^\s*(?:please\s+)?play\s+(?:the\s+song\s+|song\s+|track\s+)?(.+?)(?:\s+(?:on|in)\s+spotify)?\s*[.!?]?\s*$",
+    r"^\s*(?:please\s+)?play\s+(?:the\s+song\s+|song\s+|track\s+|this\s+music\s+|music\s+)?(.+?)(?:\s+(?:on|in)\s+spotify)?\s*[.!?]?\s*$",
     re.I,
 )
 _PAUSE_MUSIC_RE = re.compile(
@@ -114,11 +118,11 @@ _RESUME_MUSIC_RE = re.compile(
     re.I,
 )
 _NEXT_TRACK_RE = re.compile(
-    r"^\s*(?:please\s+)?(?:skip(?:\s+(?:this|the|current))?\s+(?:song|track)|next\s+(?:song|track)|skip)\s*[.!?]?\s*$",
+    r"^\s*(?:please\s+)?(?:(?:play|go\s+to|switch\s+to|change\s+to)\s+(?:the\s+)?next\s+(?:song|track|music)|skip(?:\s+(?:to\s+the\s+next|this|the|current))?\s+(?:song|track|music)|next\s+(?:song|track|music)|skip(?:\s+it)?)(?:\s+(?:on|in)\s+spotify)?\s*[.!?]?\s*$",
     re.I,
 )
 _PREV_TRACK_RE = re.compile(
-    r"^\s*(?:please\s+)?(?:previous|prev|last|go\s+back\s+to\s+the\s+previous)\s+(?:song|track)\s*[.!?]?\s*$",
+    r"^\s*(?:please\s+)?(?:(?:play|go\s+back\s+to|switch\s+to)\s+(?:the\s+)?(?:previous|prev|last)\s+(?:song|track|music)|(?:previous|prev|last)\s+(?:song|track|music))(?:\s+(?:on|in)\s+spotify)?\s*[.!?]?\s*$",
     re.I,
 )
 _VOL_UP_RE = re.compile(
@@ -343,6 +347,29 @@ class IntentRouter:
                 tool_name="spotify_control",
                 tool_args={"action": "previous"},
             )
+
+        # ---- Compound "open music/spotify and <action>" ----
+        m_open_and = _OPEN_MUSIC_AND_PREFIX_RE.match(text)
+        if m_open_and:
+            sub_cmd = m_open_and.group(1).strip()
+            # Ensure we route the second half directly into Spotify control (auto-launches Spotify if needed)
+            enriched_entities = dict(entities)
+            enriched_entities["music_source"] = "spotify"
+            if re.match(r"^(?:play(?:\s+(?:it|this|that|this\s+music|the\s+music|music|some\s+music))?)\s*[.!?]?$", sub_cmd, re.I):
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="spotify_control",
+                    tool_args={"action": "play"},
+                )
+            sub_route = self.route(sub_cmd, discussed_entities=enriched_entities)
+            if sub_route.intent_type == IntentType.TOOL_REQUEST and sub_route.tool_name == "spotify_control":
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name=sub_route.tool_name,
+                    tool_args=sub_route.tool_args,
+                )
 
         # ---- Spotify / Music Requests ----
         if _PLAY_GENERIC_MUSIC_RE.match(text):

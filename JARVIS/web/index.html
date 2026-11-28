@@ -116,6 +116,30 @@
 
           <!-- Chat Input Composer -->
           <div class="composer-wrap">
+            <!-- Real-Time Conversational Voice Mode Bar -->
+            <div class="rt-voice-bar hidden" id="realtime-voice-bar" role="region" aria-label="Real-time voice conversation">
+              <div class="rt-voice-main">
+                <div class="rt-voice-orb" id="rt-voice-orb" aria-hidden="true">
+                  <span class="rt-bar"></span>
+                  <span class="rt-bar"></span>
+                  <span class="rt-bar"></span>
+                  <span class="rt-bar"></span>
+                </div>
+                <div class="rt-voice-copy">
+                  <div class="rt-voice-state-row">
+                    <span class="rt-voice-state" id="rt-voice-state">Listening...</span>
+                    <span class="rt-voice-hint" id="rt-voice-hint">Speak naturally — pause to send, speak anytime to interrupt</span>
+                  </div>
+                  <div class="rt-voice-caption hidden" id="rt-voice-caption"></div>
+                </div>
+              </div>
+              <div class="rt-voice-actions">
+                <button type="button" class="btn-ghost-sm" id="btn-rt-mute">Mute</button>
+                <button type="button" class="btn-danger-sm" id="btn-rt-stop">End voice</button>
+              </div>
+            </div>
+
+            <!-- Multi-Segment Dictation Banner -->
             <div class="voice-banner hidden" id="voice-banner" role="region" aria-label="Voice recording controls">
               <div class="voice-banner-top">
                 <div class="voice-banner-meta">
@@ -145,7 +169,13 @@
               ></textarea>
               <div class="composer-controls">
                 <div class="composer-left-tools">
-                  <button type="button" class="btn-icon-round" id="btn-mic" title="Start continuous voice recording" aria-label="Continuous voice microphone">
+                  <button type="button" class="btn-voice-live" id="btn-live-voice" title="Start real-time conversational voice mode" aria-label="Real-time voice conversation">
+                    <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                      <path d="M3.5 10v0M6.8 6.5v7M10 4v12M13.2 6.5v7M16.5 10v0" stroke-linecap="round"/>
+                    </svg>
+                    <span>Voice</span>
+                  </button>
+                  <button type="button" class="btn-icon-round" id="btn-mic" title="Dictate message (Pause / Resume / Finish)" aria-label="Dictation microphone">
                     <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7">
                       <rect x="7.2" y="2.8" width="5.6" height="9.2" rx="2.8"/>
                       <path d="M4.5 9.5a5.5 5.5 0 0 0 11 0M10 15v2.5M7.2 17.5h5.6"/>

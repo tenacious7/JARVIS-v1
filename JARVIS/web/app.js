@@ -42,6 +42,25 @@
     ttsPlaying: false,
     ttsWarmupTriggered: false,
     assistantStateTimer: null,
+    // Real-time conversational voice mode (Pipecat-style full-duplex turn loop with barge-in)
+    rtActive: false,
+    rtPhase: "idle", // idle | listening | hearing | transcribing | thinking | speaking
+    rtMuted: false,
+    rtNoiseFloor: 0.004,
+    rtPreRoll: [],
+    rtSpeechChunks: [],
+    rtSpeakingDetected: false,
+    rtVoicedMs: 0,
+    rtSilenceMs: 0,
+    rtUtteranceMs: 0,
+    rtBargeInMs: 0,
+    rtStream: null,
+    rtAudioCtx: null,
+    rtSource: null,
+    rtProcessor: null,
+    rtTranscribing: false,
+    rtCaption: "",
+    rtCooldownUntil: 0,
   };
 
   const el = {
@@ -66,10 +85,18 @@
     chatInput: document.getElementById("chat-input"),
     btnSend: document.getElementById("btn-send"),
     btnStopGen: document.getElementById("btn-stop-gen"),
+    btnLiveVoice: document.getElementById("btn-live-voice"),
     btnMic: document.getElementById("btn-mic"),
     btnInterruptSpeech: document.getElementById("btn-interrupt-speech"),
     assistantStateBadge: document.getElementById("assistant-state-badge"),
     composerVoiceStatus: document.getElementById("composer-voice-status"),
+    rtVoiceBar: document.getElementById("realtime-voice-bar"),
+    rtVoiceOrb: document.getElementById("rt-voice-orb"),
+    rtVoiceState: document.getElementById("rt-voice-state"),
+    rtVoiceHint: document.getElementById("rt-voice-hint"),
+    rtVoiceCaption: document.getElementById("rt-voice-caption"),
+    btnRtMute: document.getElementById("btn-rt-mute"),
+    btnRtStop: document.getElementById("btn-rt-stop"),
     voiceBanner: document.getElementById("voice-banner"),
     voiceDot: document.getElementById("voice-dot"),
     voiceBannerText: document.getElementById("voice-banner-text"),
@@ -508,12 +535,7 @@
     row.appendChild(meta);
 
     if (msg.toolEvents && msg.toolEvents.length > 0) {
-      const toolNote = document.createElement("div");
-      toolNote.className = "tool-note";
-      toolNote.textContent = msg.toolEvents
-        .map((t) => `Tool: ${t.tool} (${t.success ? `${t.duration_ms} ms` : "error"})`)
-        .join(" · ");
-      row.appendChild(toolNote);
+      row.appendChild(buildToolActivityList(msg.toolEvents));
     }
 
     const bubble = document.createElement("div");
@@ -521,11 +543,16 @@
     if (msg.role === "user") {
       bubble.textContent = msg.content;
     } else if (msg.loading && !msg.content) {
-      bubble.innerHTML = '<span class="loading-indicator"><span class="loading-spinner"></span>Thinking locally...</span>';
+      const hasRunningTool = (msg.toolEvents || []).some((t) => t.running);
+      if (!hasRunningTool) {
+        bubble.innerHTML = '<span class="loading-indicator"><span class="loading-spinner"></span>Thinking locally...</span>';
+      }
     } else {
       bubble.innerHTML = renderMarkdown(msg.content);
     }
-    row.appendChild(bubble);
+    if (bubble.innerHTML || msg.role === "user") {
+      row.appendChild(bubble);
+    }
 
     if (msg.confirmation) {
       row.appendChild(buildConfirmationCard(msg.confirmation));
@@ -566,6 +593,111 @@
     }
 
     return row;
+  }
+
+  function buildToolActivityList(toolEvents) {
+    const list = document.createElement("div");
+    list.className = "tool-activity-list";
+
+    for (const ev of toolEvents) {
+      const isRunning = Boolean(ev.running);
+      const isPending = Boolean(ev.pending);
+      const isError = !isRunning && !isPending && ev.success === false;
+      const statusClass = isRunning ? "running" : isPending ? "pending" : isError ? "error" : "done";
+
+      const card = document.createElement("div");
+      card.className = `tool-activity-card ${statusClass}` + (ev._expanded ? " expanded" : "");
+
+      const header = document.createElement("button");
+      header.type = "button";
+      header.className = "tool-activity-header";
+
+      const left = document.createElement("span");
+      left.className = "tool-activity-left";
+
+      const icon = document.createElement("span");
+      icon.className = `tool-status-icon ${statusClass}`;
+      if (!isRunning) {
+        if (isError) {
+          icon.innerHTML = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="8" cy="8" r="6"/><path d="M8 5v3.5M8 11h.01"/></svg>';
+        } else if (isPending) {
+          icon.innerHTML = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="8" cy="8" r="6"/><path d="M8 4.8V8l2.2 1.4"/></svg>';
+        } else {
+          icon.innerHTML = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M3.5 8.5l3 3 6-6.5"/></svg>';
+        }
+      }
+
+      const label = document.createElement("span");
+      label.className = "tool-activity-label";
+      label.textContent = ev.label || `Using ${String(ev.tool || "tool").replace(/_/g, " ")}`;
+
+      left.appendChild(icon);
+      left.appendChild(label);
+
+      const right = document.createElement("span");
+      right.className = "tool-activity-right";
+
+      const metaText = document.createElement("span");
+      if (isRunning) {
+        metaText.textContent = "Running...";
+      } else if (isPending) {
+        metaText.textContent = "Confirm";
+      } else if (isError) {
+        metaText.textContent = "Failed";
+      } else if (ev.duration_ms !== undefined && ev.duration_ms !== null) {
+        metaText.textContent = `${Math.round(Number(ev.duration_ms))} ms`;
+      } else {
+        metaText.textContent = "Done";
+      }
+
+      const chev = document.createElement("span");
+      chev.className = "tool-activity-chevron";
+      chev.innerHTML = '<svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 4.5L6 7.5L9 4.5"/></svg>';
+
+      right.appendChild(metaText);
+      right.appendChild(chev);
+
+      header.appendChild(left);
+      header.appendChild(right);
+
+      const details = document.createElement("div");
+      details.className = "tool-activity-details";
+
+      const toolLine = document.createElement("div");
+      toolLine.className = "tool-detail-line";
+      toolLine.innerHTML = `<span class="tool-detail-key">Tool</span>${escapeHtml(ev.tool || "")}`;
+      details.appendChild(toolLine);
+
+      if (ev.arguments && typeof ev.arguments === "object" && Object.keys(ev.arguments).length > 0) {
+        const argParts = Object.entries(ev.arguments)
+          .filter(([, v]) => v !== "" && v !== null && v !== undefined)
+          .map(([k, v]) => `${k}: ${String(v).slice(0, 80)}`);
+        if (argParts.length > 0) {
+          const argsLine = document.createElement("div");
+          argsLine.className = "tool-detail-line";
+          argsLine.innerHTML = `<span class="tool-detail-key">Action</span>${escapeHtml(argParts.join(" · "))}`;
+          details.appendChild(argsLine);
+        }
+      }
+
+      if (ev.summary) {
+        const sumLine = document.createElement("div");
+        sumLine.className = "tool-detail-line";
+        sumLine.innerHTML = `<span class="tool-detail-key">Result</span>${escapeHtml(ev.summary)}`;
+        details.appendChild(sumLine);
+      }
+
+      header.onclick = () => {
+        ev._expanded = !ev._expanded;
+        card.classList.toggle("expanded", ev._expanded);
+      };
+
+      card.appendChild(header);
+      card.appendChild(details);
+      list.appendChild(card);
+    }
+
+    return list;
   }
 
   function buildConfirmationCard(conf) {
@@ -739,6 +871,9 @@
   }
 
   function isAutoSpeakEnabled() {
+    if (state.rtActive) {
+      return Boolean(state.settings?.voice?.enabled && state.settings?.voice?.tts_enabled);
+    }
     return Boolean(
       state.settings?.voice?.enabled &&
       state.settings?.voice?.tts_enabled &&
@@ -755,23 +890,39 @@
     "e.g", "i.e", "no", "fig", "vol", "inc", "ltd", "corp", "approx",
   ]);
 
+  const TTS_BARE_LANG_RE = /^(?:json|yaml|yml|bash|sh|powershell|python|py|javascript|js|typescript|ts|html|css|xml|sql)$/i;
+
   function cleanTextForBrowserSpeech(text) {
     let cleaned = String(text || "");
-    cleaned = cleaned.replace(/```[\s\S]*?```/g, " ");
-    cleaned = cleaned.replace(/`([^`]+)`/g, "$1");
+    // Strip <tool_call> blocks (closed or partial)
+    cleaned = cleaned.replace(/<tool_call\b[\s\S]*?(?:<\/tool_call>|$)/gi, " ");
+    // Strip closed and unclosed fenced code blocks (prevents speaking 'json' aloud)
+    cleaned = cleaned.replace(/```[a-zA-Z0-9_+-]*[\s\S]*?```/g, " ");
+    cleaned = cleaned.replace(/```[a-zA-Z0-9_+-]*[\s\S]*$/g, " ");
+    // Strip raw JSON objects
+    cleaned = cleaned.replace(/\{[\s\S]*?"[\w-]+"\s*:[\s\S]*?\}/g, " ");
+    // Replace markdown links with display text and strip raw URLs / Spotify URIs
     cleaned = cleaned.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, "$1");
-    cleaned = cleaned.replace(/https?:\/\/\S+/g, "");
-    cleaned = cleaned.replace(/[*_#>~|]+/g, " ");
+    cleaned = cleaned.replace(/(?:https?:\/\/\S+|spotify:\S+)/gi, " ");
+    // Strip technical parenthetical metadata not meant to be spoken aloud
+    cleaned = cleaned.replace(
+      /\s*\((?:verified playing|Remembered permission[^)]*|Local Windows fallback[^)]*|live local telemetry|live nvidia-smi telemetry|retrieved online[^)]*)\)/gi,
+      ""
+    );
+    cleaned = cleaned.replace(/`([^`]+)`/g, "$1");
+    cleaned = cleaned.replace(/[`*_#>~|]+/g, " ");
     cleaned = cleaned.replace(/\s+/g, " ").trim();
+    if (TTS_BARE_LANG_RE.test(cleaned)) return "";
     return cleaned;
   }
 
   class SentenceStreamBuffer {
-    constructor(minChars = 16, maxChars = 280) {
+    constructor(minChars = 10, maxChars = 260) {
       this.minChars = minChars;
       this.maxChars = maxChars;
       this.buf = "";
       this.inCodeFence = false;
+      this.inToolCall = false;
     }
 
     feed(delta) {
@@ -781,6 +932,12 @@
     }
 
     flush() {
+      if (this.inCodeFence || this.inToolCall) {
+        this.buf = "";
+        this.inCodeFence = false;
+        this.inToolCall = false;
+        return [];
+      }
       const emitted = this._drain(true);
       const tail = cleanTextForBrowserSpeech(this.buf);
       this.buf = "";
@@ -792,7 +949,32 @@
 
     _drain(force) {
       const out = [];
-      // Skip fenced code blocks cleanly while streaming
+
+      // Suppress <tool_call>...</tool_call> blocks completely
+      while (true) {
+        if (this.inToolCall) {
+          const endIdx = this.buf.indexOf("</tool_call>");
+          if (endIdx === -1) {
+            if (this.buf.length > 12) this.buf = this.buf.slice(-12);
+            return out;
+          }
+          this.buf = this.buf.slice(endIdx + "</tool_call>".length);
+          this.inToolCall = false;
+          continue;
+        }
+        const startTc = this.buf.indexOf("<tool_call");
+        if (startTc !== -1) {
+          const before = this.buf.slice(0, startTc);
+          this.buf = this.buf.slice(startTc);
+          this.inToolCall = true;
+          const cleaned = cleanTextForBrowserSpeech(before);
+          if (cleaned && /[A-Za-z0-9]/.test(cleaned)) out.push(cleaned);
+          continue;
+        }
+        break;
+      }
+
+      // Skip fenced code blocks cleanly while streaming (never speak 'json' or code)
       while (this.buf.includes("```")) {
         const idx = this.buf.indexOf("```");
         if (!this.inCodeFence) {
@@ -806,7 +988,15 @@
           this.inCodeFence = false;
         }
       }
-      if (this.inCodeFence) return out;
+      if (this.inCodeFence) {
+        if (this.buf.length > 4) this.buf = this.buf.slice(-4);
+        return out;
+      }
+
+      // Hold back trailing partial fence (` or ``) or partial <tool_call prefix
+      if (!force && (this.buf.endsWith("`") || /<[a-z_]{0,9}$/i.test(this.buf))) {
+        return out;
+      }
 
       while (this.buf.length > 0) {
         const splitIdx = this._findBoundary(this.buf);
@@ -846,7 +1036,6 @@
           let end = i + 1;
           while (end < n && ".!?\"')]}".includes(text[end])) end++;
           const nextCh = end < n ? text[end] : "";
-          // Require trailing whitespace so decimals (3.14) and URLs don't split
           if (!nextCh || !/\s/.test(nextCh)) continue;
           if (ch === ".") {
             if (i > 0 && /\d/.test(text[i - 1]) && i + 1 < n && /\d/.test(text[i + 1])) continue;
@@ -860,7 +1049,7 @@
     }
   }
 
-  function createStreamingTtsController() {
+  function createStreamingTtsController(onPlaybackFinished = null) {
     stopBrowserAudio();
     const runId = state.ttsRunId;
     const sentenceBuf = new SentenceStreamBuffer();
@@ -870,6 +1059,15 @@
     const MAX_PREFETCH = 2;
     let streamFinished = false;
     let playbackRunning = false;
+    let finishedCallbackFired = false;
+
+    const notifyDone = () => {
+      if (finishedCallbackFired) return;
+      finishedCallbackFired = true;
+      if (typeof onPlaybackFinished === "function") {
+        onPlaybackFinished();
+      }
+    };
 
     const pumpFetches = () => {
       if (runId !== state.ttsRunId) return;
@@ -927,9 +1125,13 @@
         if (streamFinished) {
           state.ttsPlaying = false;
           el.btnInterruptSpeech.classList.add("hidden");
-          if (!state.generating && state.voiceState === "idle") {
+          if (state.rtActive) {
+            state.rtCooldownUntil = Date.now() + 350;
+            setRealtimePhase("listening");
+          } else if (!state.generating && state.voiceState === "idle") {
             setAssistantState("completed");
           }
+          notifyDone();
         }
         return;
       }
@@ -949,6 +1151,9 @@
       state.ttsPlaying = true;
       el.btnInterruptSpeech.classList.remove("hidden");
       setAssistantState("speaking");
+      if (state.rtActive) {
+        setRealtimePhase("speaking");
+      }
 
       const audio = new Audio(slot.blobUrl);
       state.currentAudio = audio;
@@ -1012,8 +1217,17 @@
   async function consumeSseStream(url, payload, assistantMsg) {
     state.abortController = new AbortController();
     setGeneratingUI(true);
+    if (state.rtActive) {
+      setRealtimePhase("thinking");
+    }
 
-    const streamingTts = isAutoSpeakEnabled() ? createStreamingTtsController() : null;
+    const streamingTts = isAutoSpeakEnabled()
+      ? createStreamingTtsController(() => {
+          if (state.rtActive && !state.generating) {
+            setRealtimePhase("listening");
+          }
+        })
+      : null;
     let receivedAnyToken = false;
 
     try {
@@ -1051,13 +1265,46 @@
           } else if (evt.type === "status") {
             if (evt.state === "running_tool") {
               setAssistantState("running_tool", evt.detail || "Running Tool");
+              if (state.rtActive) setRealtimePhase("thinking", evt.detail || "Using tool...");
             } else if (evt.state === "thinking") {
               setAssistantState("thinking");
+              if (state.rtActive) setRealtimePhase("thinking");
             }
-          } else if (evt.type === "tool") {
-            setAssistantState("running_tool", `Tool: ${evt.tool}`);
+          } else if (evt.type === "tool_start") {
+            setAssistantState("running_tool", evt.label || `Using ${evt.tool}`);
+            if (state.rtActive) setRealtimePhase("thinking", evt.label || `Using ${evt.tool}...`);
             assistantMsg.toolEvents = assistantMsg.toolEvents || [];
-            assistantMsg.toolEvents.push(evt);
+            assistantMsg.toolEvents.push({
+              id: evt.id,
+              tool: evt.tool,
+              label: evt.label,
+              arguments: evt.arguments,
+              running: true,
+              success: true,
+            });
+            renderMessages();
+          } else if (evt.type === "tool") {
+            assistantMsg.toolEvents = assistantMsg.toolEvents || [];
+            const matchIdx = assistantMsg.toolEvents.findIndex(
+              (t) => (evt.id && t.id === evt.id) || (t.running && t.tool === evt.tool)
+            );
+            const completedEntry = {
+              id: evt.id,
+              tool: evt.tool,
+              label: evt.label || (matchIdx >= 0 ? assistantMsg.toolEvents[matchIdx].label : undefined),
+              arguments: evt.arguments,
+              running: false,
+              pending: Boolean(evt.pending),
+              success: evt.success !== false,
+              duration_ms: evt.duration_ms,
+              summary: evt.summary,
+              _expanded: matchIdx >= 0 ? assistantMsg.toolEvents[matchIdx]._expanded : false,
+            };
+            if (matchIdx >= 0) {
+              assistantMsg.toolEvents[matchIdx] = completedEntry;
+            } else {
+              assistantMsg.toolEvents.push(completedEntry);
+            }
             renderMessages();
           } else if (evt.type === "confirmation") {
             assistantMsg.confirmation = evt.confirmation;
@@ -1103,6 +1350,8 @@
 
       if (streamingTts && assistantMsg.content) {
         streamingTts.finish(receivedAnyToken ? "" : assistantMsg.content);
+      } else if (state.rtActive) {
+        setRealtimePhase("listening");
       } else if (!state.ttsPlaying && state.voiceState === "idle") {
         setAssistantState("completed");
       }
@@ -1239,12 +1488,33 @@
       merged.set(chunk, offset);
       offset += chunk.length;
     }
+
+    // Remove DC offset and gently normalize quiet laptop microphones for accurate Whisper.cpp pickup
+    let mean = 0;
+    for (let i = 0; i < merged.length; i++) mean += merged[i];
+    mean /= Math.max(1, merged.length);
+
+    let peak = 0;
+    for (let i = 0; i < merged.length; i++) {
+      const v = merged[i] - mean;
+      merged[i] = v;
+      const av = Math.abs(v);
+      if (av > peak) peak = av;
+    }
+    const gain = peak > 0.012 ? Math.min(6.0, 0.75 / peak) : 1.0;
+
     const ratio = inputSampleRate / targetRate;
     const newLen = Math.max(1, Math.floor(merged.length / ratio));
     const samples = new Int16Array(newLen);
     for (let i = 0; i < newLen; i++) {
-      const s = Math.max(-1, Math.min(1, merged[Math.floor(i * ratio)] || 0));
-      samples[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+      const srcPos = i * ratio;
+      const idx = Math.floor(srcPos);
+      const frac = srcPos - idx;
+      const s0 = merged[idx] || 0;
+      const s1 = merged[Math.min(merged.length - 1, idx + 1)] || s0;
+      const interp = (s0 + (s1 - s0) * frac) * gain;
+      const clamped = Math.max(-1, Math.min(1, interp));
+      samples[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
     }
 
     const buf = new ArrayBuffer(44 + samples.length * 2);
@@ -1656,12 +1926,351 @@
   }
 
   async function togglePushToTalk() {
+    if (state.rtActive) {
+      await stopRealtimeVoice();
+    }
     if (state.voiceState === "idle") {
       await startVoiceSession();
     } else if (state.voiceState === "recording") {
       await pauseVoiceSession();
     } else if (state.voiceState === "paused") {
       await resumeVoiceSession();
+    }
+  }
+
+  /* ============================================================
+     REAL-TIME CONVERSATIONAL VOICE MODE (HANDS-FREE + BARGE-IN)
+     ============================================================ */
+
+  function setRealtimePhase(phase, customLabel = null) {
+    state.rtPhase = phase;
+    updateRealtimeVoiceUI(customLabel);
+  }
+
+  function updateRealtimeVoiceBars(rms) {
+    if (!el.rtVoiceOrb || !state.rtActive) return;
+    if (state.rtPhase === "speaking") return; // CSS waveform animates while Jarvis speaks
+    const bars = el.rtVoiceOrb.querySelectorAll(".rt-bar");
+    const level = Math.min(1, Math.max(0, rms * 14));
+    const weights = [0.65, 1.0, 0.85, 0.55];
+    bars.forEach((bar, idx) => {
+      const h = state.rtMuted ? 4 : Math.round(5 + level * 15 * weights[idx % weights.length]);
+      bar.style.height = `${h}px`;
+    });
+  }
+
+  function updateRealtimeVoiceUI(customLabel = null) {
+    if (!el.rtVoiceBar) return;
+    if (el.btnLiveVoice) {
+      el.btnLiveVoice.classList.toggle("active", state.rtActive);
+    }
+    if (!state.rtActive) {
+      el.rtVoiceBar.classList.add("hidden");
+      el.rtVoiceBar.classList.remove("speaking", "hearing", "muted");
+      return;
+    }
+
+    el.rtVoiceBar.classList.remove("hidden");
+    el.rtVoiceBar.classList.toggle("speaking", state.rtPhase === "speaking");
+    el.rtVoiceBar.classList.toggle("hearing", state.rtPhase === "hearing");
+    el.rtVoiceBar.classList.toggle("muted", state.rtMuted);
+
+    const labels = {
+      listening: "Listening...",
+      hearing: "Hearing you...",
+      transcribing: "Understanding...",
+      thinking: "Thinking...",
+      speaking: "Speaking...",
+    };
+    const stateText = state.rtMuted ? "Microphone muted" : (customLabel || labels[state.rtPhase] || "Listening...");
+    if (el.rtVoiceState) el.rtVoiceState.textContent = stateText;
+    if (el.btnRtMute) el.btnRtMute.textContent = state.rtMuted ? "Unmute" : "Mute";
+
+    if (el.rtVoiceCaption) {
+      if (state.rtCaption) {
+        el.rtVoiceCaption.textContent = state.rtCaption;
+        el.rtVoiceCaption.classList.remove("hidden");
+      } else {
+        el.rtVoiceCaption.classList.add("hidden");
+      }
+    }
+
+    if (state.rtPhase === "listening" || state.rtPhase === "hearing") {
+      setAssistantState("listening", state.rtMuted ? "Muted" : "Live Voice");
+    } else if (state.rtPhase === "transcribing") {
+      setAssistantState("transcribing");
+    } else if (state.rtPhase === "speaking") {
+      setAssistantState("speaking");
+    }
+  }
+
+  async function releaseRealtimeAudio() {
+    try {
+      if (state.rtProcessor) {
+        state.rtProcessor.onaudioprocess = null;
+        state.rtProcessor.disconnect();
+      }
+      if (state.rtSource) {
+        state.rtSource.disconnect();
+      }
+    } catch (_) {}
+    state.rtProcessor = null;
+    state.rtSource = null;
+
+    if (state.rtAudioCtx) {
+      await state.rtAudioCtx.close().catch(() => {});
+      state.rtAudioCtx = null;
+    }
+    if (state.rtStream) {
+      state.rtStream.getTracks().forEach((t) => {
+        t.onended = null;
+        t.stop();
+      });
+      state.rtStream = null;
+    }
+  }
+
+  async function dispatchRealtimeUtterance(chunks, sampleRate) {
+    if (!state.rtActive || state.rtTranscribing || chunks.length === 0) return;
+    state.rtTranscribing = true;
+    setRealtimePhase("transcribing");
+
+    try {
+      const wavBlob = encodePcmToWav(chunks, sampleRate);
+      const resp = await fetch("/api/voice/transcribe", {
+        method: "POST",
+        headers: { "Content-Type": "audio/wav" },
+        body: wavBlob,
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!state.rtActive) return;
+
+      if (!resp.ok || !data.ok) {
+        el.composerVoiceStatus.textContent = data.error || "Local STT is not configured.";
+        setRealtimePhase("listening");
+        return;
+      }
+
+      const transcript = String(data.text || "").trim();
+      if (!transcript || transcript.length < 2) {
+        setRealtimePhase("listening");
+        return;
+      }
+
+      state.rtCaption = `You: "${transcript}"`;
+      updateRealtimeVoiceUI();
+      await sendMessage(transcript);
+    } catch (err) {
+      el.composerVoiceStatus.textContent = `Voice turn error: ${err.message}`;
+      if (state.rtActive) setRealtimePhase("listening");
+    } finally {
+      state.rtTranscribing = false;
+      if (state.rtActive && !state.generating && !state.ttsPlaying) {
+        setRealtimePhase("listening");
+      }
+    }
+  }
+
+  async function startRealtimeVoice() {
+    if (state.rtActive) return;
+    if (state.voiceState !== "idle") {
+      await cancelVoiceSession();
+    }
+    stopBrowserAudio();
+    triggerTtsWarmupIfReady();
+
+    try {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw new Error("Browser microphone access is unavailable.");
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
+      });
+      const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
+      const ctx = new AudioContextCtor();
+      const src = ctx.createMediaStreamSource(stream);
+      const proc = ctx.createScriptProcessor(2048, 1, 1);
+
+      state.rtActive = true;
+      state.rtMuted = false;
+      state.rtNoiseFloor = 0.005;
+      state.rtPreRoll = [];
+      state.rtSpeechChunks = [];
+      state.rtSpeakingDetected = false;
+      state.rtVoicedMs = 0;
+      state.rtSilenceMs = 0;
+      state.rtUtteranceMs = 0;
+      state.rtBargeInMs = 0;
+      state.rtTranscribing = false;
+      state.rtCaption = "";
+      state.rtCooldownUntil = Date.now() + 250;
+
+      const PRE_ROLL_MAX_CHUNKS = Math.max(4, Math.ceil((ctx.sampleRate * 0.5) / 2048));
+      const ENDPOINT_SILENCE_MS = 1000;
+      const MIN_VOICED_MS = 220;
+      const MAX_UTTERANCE_MS = 16000;
+      const BARGE_IN_HOLD_MS = 260;
+
+      stream.getAudioTracks().forEach((track) => {
+        track.onended = () => {
+          if (state.rtActive) {
+            el.composerVoiceStatus.textContent = "Microphone disconnected — live voice ended.";
+            stopRealtimeVoice();
+          }
+        };
+      });
+
+      proc.onaudioprocess = (ev) => {
+        if (!state.rtActive) return;
+        const ch = ev.inputBuffer.getChannelData(0);
+        const copy = new Float32Array(ch);
+        const frameMs = (copy.length / ctx.sampleRate) * 1000;
+
+        if (state.rtMuted) {
+          updateRealtimeVoiceBars(0);
+          return;
+        }
+
+        let sumSq = 0;
+        for (let i = 0; i < copy.length; i++) sumSq += copy[i] * copy[i];
+        const rms = Math.sqrt(sumSq / Math.max(1, copy.length));
+        updateRealtimeVoiceBars(rms);
+
+        // Barge-in detection while Jarvis is speaking or thinking
+        if (state.ttsPlaying || state.generating || state.rtTranscribing) {
+          if (state.rtTranscribing) return;
+          const bargeThreshold = Math.max(0.045, state.rtNoiseFloor * 4.2);
+          if (rms >= bargeThreshold) {
+            state.rtBargeInMs += frameMs;
+            if (state.rtBargeInMs >= BARGE_IN_HOLD_MS) {
+              state.rtBargeInMs = 0;
+              stopBrowserAudio();
+              if (state.abortController) {
+                state.abortController.abort();
+              }
+              state.rtSpeechChunks = state.rtPreRoll.slice();
+              state.rtSpeechChunks.push(copy);
+              state.rtSpeakingDetected = true;
+              state.rtVoicedMs = BARGE_IN_HOLD_MS;
+              state.rtSilenceMs = 0;
+              state.rtUtteranceMs = frameMs;
+              setRealtimePhase("hearing");
+            }
+          } else {
+            state.rtBargeInMs = 0;
+            // Keep a short pre-roll ready for immediate barge-in pickup
+            state.rtPreRoll.push(copy);
+            if (state.rtPreRoll.length > PRE_ROLL_MAX_CHUNKS) state.rtPreRoll.shift();
+          }
+          return;
+        }
+
+        if (Date.now() < state.rtCooldownUntil) {
+          state.rtPreRoll.push(copy);
+          if (state.rtPreRoll.length > PRE_ROLL_MAX_CHUNKS) state.rtPreRoll.shift();
+          return;
+        }
+
+        const speechThreshold = Math.max(0.011, state.rtNoiseFloor * 2.5);
+        const continueThreshold = Math.max(0.008, state.rtNoiseFloor * 1.9);
+
+        if (!state.rtSpeakingDetected) {
+          state.rtPreRoll.push(copy);
+          if (state.rtPreRoll.length > PRE_ROLL_MAX_CHUNKS) state.rtPreRoll.shift();
+
+          if (rms >= speechThreshold) {
+            state.rtVoicedMs += frameMs;
+            if (state.rtVoicedMs >= 130) {
+              state.rtSpeakingDetected = true;
+              state.rtSpeechChunks = state.rtPreRoll.slice();
+              state.rtPreRoll = [];
+              state.rtSilenceMs = 0;
+              state.rtUtteranceMs = state.rtSpeechChunks.length * frameMs;
+              setRealtimePhase("hearing");
+            }
+          } else {
+            state.rtVoicedMs = Math.max(0, state.rtVoicedMs - frameMs);
+            // Smoothly adapt ambient room/fan noise floor during silence
+            state.rtNoiseFloor = Math.min(0.03, Math.max(0.002, state.rtNoiseFloor * 0.94 + rms * 0.06));
+          }
+        } else {
+          state.rtSpeechChunks.push(copy);
+          state.rtUtteranceMs += frameMs;
+          if (rms >= continueThreshold) {
+            state.rtVoicedMs += frameMs;
+            state.rtSilenceMs = 0;
+          } else {
+            state.rtSilenceMs += frameMs;
+          }
+
+          if (
+            (state.rtSilenceMs >= ENDPOINT_SILENCE_MS && state.rtVoicedMs >= MIN_VOICED_MS) ||
+            state.rtUtteranceMs >= MAX_UTTERANCE_MS
+          ) {
+            const captured = state.rtSpeechChunks;
+            state.rtSpeechChunks = [];
+            state.rtSpeakingDetected = false;
+            state.rtVoicedMs = 0;
+            state.rtSilenceMs = 0;
+            state.rtUtteranceMs = 0;
+            dispatchRealtimeUtterance(captured, ctx.sampleRate);
+          }
+        }
+      };
+
+      src.connect(proc);
+      proc.connect(ctx.destination);
+
+      state.rtStream = stream;
+      state.rtAudioCtx = ctx;
+      state.rtSource = src;
+      state.rtProcessor = proc;
+
+      setRealtimePhase("listening");
+    } catch (err) {
+      state.rtActive = false;
+      await releaseRealtimeAudio();
+      updateRealtimeVoiceUI();
+      el.composerVoiceStatus.textContent = `Live voice error: ${err.message}`;
+    }
+  }
+
+  async function stopRealtimeVoice() {
+    state.rtActive = false;
+    state.rtPhase = "idle";
+    state.rtMuted = false;
+    state.rtSpeakingDetected = false;
+    state.rtSpeechChunks = [];
+    state.rtPreRoll = [];
+    state.rtCaption = "";
+    stopBrowserAudio();
+    await releaseRealtimeAudio();
+    updateRealtimeVoiceUI();
+    if (!state.generating) setAssistantState("idle");
+  }
+
+  function toggleRealtimeMute() {
+    if (!state.rtActive) return;
+    state.rtMuted = !state.rtMuted;
+    if (state.rtMuted) {
+      state.rtSpeakingDetected = false;
+      state.rtSpeechChunks = [];
+      state.rtVoicedMs = 0;
+      state.rtSilenceMs = 0;
+    }
+    updateRealtimeVoiceUI();
+  }
+
+  async function toggleRealtimeVoice() {
+    if (state.rtActive) {
+      await stopRealtimeVoice();
+    } else {
+      await startRealtimeVoice();
     }
   }
 
@@ -2220,6 +2829,9 @@
 
     el.btnSend.onclick = () => sendMessage();
     el.btnStopGen.onclick = () => stopGeneration();
+    if (el.btnLiveVoice) el.btnLiveVoice.onclick = () => toggleRealtimeVoice();
+    if (el.btnRtMute) el.btnRtMute.onclick = () => toggleRealtimeMute();
+    if (el.btnRtStop) el.btnRtStop.onclick = () => stopRealtimeVoice();
     el.btnMic.onclick = () => togglePushToTalk();
     el.btnVoicePause.onclick = () => {
       if (state.voiceState === "recording") pauseVoiceSession();

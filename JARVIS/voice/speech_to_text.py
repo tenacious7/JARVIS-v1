@@ -35,8 +35,96 @@ try:
 except ImportError:
     httpx = None  # type: ignore
 
+import array
+import io
+import wave
+
 _WS_RE = re.compile(r"\s+")
-_BLANK_AUDIO_RE = re.compile(r"^\s*\[(?:BLANK_AUDIO|MUSIC|SILENCE|INAUDIBLE|\s*)\]\s*$", re.I)
+_BLANK_AUDIO_RE = re.compile(
+    r"^\s*(?:\[(?:BLANK_AUDIO|MUSIC|SILENCE|INAUDIBLE|APPLAUSE|LAUGHTER|NOISE|\s*)\]|\((?:music|upbeat music|silence|applause|laughter|sighs|inaudible|background noise|static|blank audio)\))\s*$",
+    re.I,
+)
+_INLINE_ARTIFACT_RE = re.compile(
+    r"(?:\[(?:BLANK_AUDIO|SILENCE|MUSIC|INAUDIBLE|NOISE)\]|\((?:music|upbeat music|silence|applause|laughter|sighs|inaudible|background noise|static|blank audio)\))",
+    re.I,
+)
+_HALLUCINATION_PHRASES = frozenset(
+    {
+        "thank you for watching",
+        "thanks for watching",
+        "please subscribe",
+        "subtitles by",
+        "transcribed by",
+        "you",
+    }
+)
+
+
+def normalize_wav_pcm(wav_bytes: bytes, target_peak: float = 0.72, max_gain: float = 8.0) -> bytes:
+    """Remove DC offset and gently normalize quiet 16-bit mono PCM WAV audio for better Whisper.cpp pickup.
+
+    Leaves audio untouched if it is not 16-bit PCM WAV or if it is pure silence (prevents boosting fan noise).
+    """
+    if not wav_bytes or len(wav_bytes) < 44:
+        return wav_bytes
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            framerate = wf.getframerate()
+            frames = wf.readframes(wf.getnframes())
+    except Exception:
+        return wav_bytes
+
+    if sampwidth != 2 or channels < 1 or not frames:
+        return wav_bytes
+
+    samples = array.array("h")
+    samples.frombytes(frames)
+    n = len(samples)
+    if n < 160:
+        return wav_bytes
+
+    # Remove DC offset
+    mean = sum(samples) / n
+    centered = [s - mean for s in samples]
+    peak = max(abs(x) for x in centered)
+
+    # Ignore near-silent buffers so we don't amplify static/fan floor into Whisper hallucinations
+    if peak < 180.0:
+        return wav_bytes
+
+    desired_peak = 32767.0 * max(0.2, min(0.95, target_peak))
+    gain = min(max_gain, desired_peak / peak)
+    if 0.92 <= gain <= 1.08:
+        return wav_bytes
+
+    normalized = array.array(
+        "h",
+        (max(-32768, min(32767, int(round(x * gain)))) for x in centered),
+    )
+    out_buf = io.BytesIO()
+    with wave.open(out_buf, "wb") as out_wf:
+        out_wf.setnchannels(channels)
+        out_wf.setsampwidth(2)
+        out_wf.setframerate(framerate)
+        out_wf.writeframes(normalized.tobytes())
+    return out_buf.getvalue()
+
+
+def clean_whisper_transcript(raw_text: str) -> str:
+    """Remove Whisper.cpp blank/noise bracketed artifacts and known silence hallucinations."""
+    text = _WS_RE.sub(" ", (raw_text or "").strip())
+    if not text or _BLANK_AUDIO_RE.match(text):
+        return ""
+    text = _INLINE_ARTIFACT_RE.sub("", text).strip()
+    text = _WS_RE.sub(" ", text).strip()
+    if not text:
+        return ""
+    normalized_low = re.sub(r"[^\w\s]", "", text).strip().lower()
+    if normalized_low in _HALLUCINATION_PHRASES:
+        return ""
+    return text
 
 
 def merge_transcript_segments(segments: list[str]) -> str:
@@ -47,12 +135,7 @@ def merge_transcript_segments(segments: list[str]) -> str:
     """
     cleaned_parts: list[str] = []
     for raw in segments:
-        text = _WS_RE.sub(" ", (raw or "").strip())
-        if not text or _BLANK_AUDIO_RE.match(text):
-            continue
-        # Remove inline [BLANK_AUDIO] artifacts without losing surrounding words
-        text = re.sub(r"\[(?:BLANK_AUDIO|SILENCE)\]", "", text, flags=re.I).strip()
-        text = _WS_RE.sub(" ", text)
+        text = clean_whisper_transcript(raw)
         if not text:
             continue
 
@@ -78,11 +161,7 @@ def merge_transcript_segments(segments: list[str]) -> str:
         if not remainder:
             continue
 
-        # Join naturally, preserving punctuation from the previous segment
-        if prev[-1] not in ".!?,;:":
-            cleaned_parts.append(remainder)
-        else:
-            cleaned_parts.append(remainder)
+        cleaned_parts.append(remainder)
 
     return _WS_RE.sub(" ", " ".join(cleaned_parts)).strip()
 
@@ -264,18 +343,24 @@ class WhisperCppSTT:
             resp = self._http_client.post(
                 endpoint,
                 files={"file": ("segment.wav", wav_bytes, "audio/wav")},
-                data={"response_format": "json", "temperature": "0.0"},
+                data={
+                    "response_format": "json",
+                    "temperature": "0.0",
+                    "temperature_inc": "0.0",
+                },
                 timeout=45.0,
             )
             resp.raise_for_status()
             data = resp.json()
-            return str(data.get("text") or "").strip()
+            return clean_whisper_transcript(str(data.get("text") or ""))
 
         boundary = f"----JarvisBoundary{uuid.uuid4().hex}"
         mime = mimetypes.guess_type("segment.wav")[0] or "audio/wav"
         body = (
             f"--{boundary}\r\n"
             f'Content-Disposition: form-data; name="response_format"\r\n\r\njson\r\n'
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="temperature"\r\n\r\n0.0\r\n'
             f"--{boundary}\r\n"
             f'Content-Disposition: form-data; name="file"; filename="segment.wav"\r\n'
             f"Content-Type: {mime}\r\n\r\n"
@@ -291,7 +376,7 @@ class WhisperCppSTT:
             import json
 
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            return str(data.get("text") or "").strip()
+            return clean_whisper_transcript(str(data.get("text") or ""))
 
     def transcribe_wav_bytes(self, wav_bytes: bytes) -> str:
         """Transcribe raw WAV bytes using persistent whisper-server when available, else whisper-cli."""
@@ -299,10 +384,11 @@ class WhisperCppSTT:
         if not status.ready:
             raise RuntimeError(f"Whisper.cpp STT is not ready: {status.detail}")
 
+        prepared_wav = normalize_wav_pcm(wav_bytes)
         srv_url = self._ensure_persistent_server()
         if srv_url:
             try:
-                return self._transcribe_via_server(srv_url, wav_bytes)
+                return self._transcribe_via_server(srv_url, prepared_wav)
             except Exception as exc:
                 self._logger.warning("whisper-server request failed (%s); falling back to CLI.", exc)
                 self._active_server_url = None
@@ -310,7 +396,7 @@ class WhisperCppSTT:
         tmp_path: Path | None = None
         try:
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-                tmp.write(wav_bytes)
+                tmp.write(prepared_wav)
                 tmp_path = Path(tmp.name)
             return self.transcribe_wav(tmp_path)
         finally:

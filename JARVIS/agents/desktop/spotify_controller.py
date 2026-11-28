@@ -72,9 +72,8 @@ $target = $null
 foreach ($s in $sessions) {
     if ($s.SourceAppUserModelId -match 'Spotify') { $target = $s; break }
 }
-if (-not $target) { $target = $mgr.GetCurrentSession() }
 if (-not $target) {
-    @{ session_found = $false; verified = $true; playback_status = 'Closed' } | ConvertTo-Json -Compress
+    @{ session_found = $false; is_spotify = $false; verified = $true; playback_status = 'Closed' } | ConvertTo-Json -Compress
     exit 0
 }
 $info = $target.GetPlaybackInfo()
@@ -92,7 +91,7 @@ try {
     session_found = $true
     verified = $true
     source_app_id = [string]$target.SourceAppUserModelId
-    is_spotify = ($target.SourceAppUserModelId -match 'Spotify')
+    is_spotify = $true
     playback_status = $statusName
     title = $title
     artist = $artist
@@ -119,9 +118,8 @@ $target = $null
 foreach ($s in $sessions) {
     if ($s.SourceAppUserModelId -match 'Spotify') { $target = $s; break }
 }
-if (-not $target) { $target = $mgr.GetCurrentSession() }
 if (-not $target) {
-    @{ session_found = $false; invoked = $false } | ConvertTo-Json -Compress
+    @{ session_found = $false; is_spotify = $false; invoked = $false } | ConvertTo-Json -Compress
     exit 0
 }
 $ok = Await ($target.__METHOD__()) ([bool])
@@ -129,8 +127,35 @@ $ok = Await ($target.__METHOD__()) ([bool])
     session_found = $true
     invoked = [bool]$ok
     source_app_id = [string]$target.SourceAppUserModelId
-    is_spotify = ($target.SourceAppUserModelId -match 'Spotify')
+    is_spotify = $true
 } | ConvertTo-Json -Compress
+"""
+
+_PS_SPOTIFY_SHORTCUT_TEMPLATE = r"""
+$ErrorActionPreference = 'Stop'
+$procs = Get-Process -Name Spotify -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }
+if (-not $procs) {
+    @{ focused = $false; sent = $false } | ConvertTo-Json -Compress
+    exit 0
+}
+$wshell = New-Object -ComObject WScript.Shell
+$focused = $false
+foreach ($p in $procs) {
+    if ($wshell.AppActivate($p.Id)) {
+        $focused = $true
+        break
+    }
+}
+if (-not $focused) {
+    $focused = $wshell.AppActivate('Spotify')
+}
+if ($focused) {
+    Start-Sleep -Milliseconds 250
+    $wshell.SendKeys('__KEYS__')
+    @{ focused = $true; sent = $true } | ConvertTo-Json -Compress
+} else {
+    @{ focused = $false; sent = $false } | ConvertTo-Json -Compress
+}
 """
 
 _GSMTC_METHODS: dict[str, str] = {
@@ -339,8 +364,60 @@ class SpotifyController:
                 detail=f"Media session check failed: {exc}",
             )
 
+    def trigger_spotify_desktop_shortcut(
+        self,
+        action: str,
+        uri_used: str | None = None,
+    ) -> tuple[bool, str]:
+        """Focus the Spotify Desktop window on Windows and send its native playback shortcut."""
+        if self._platform != "Windows":
+            return False, "Desktop shortcut fallback requires Windows."
+
+        key_map = {
+            "play": " ",
+            "resume": " ",
+            "pause": " ",
+            "stop": " ",
+            "next": "^{RIGHT}",
+            "previous": "^{LEFT}",
+        }
+        keys = key_map.get(action)
+        if not keys:
+            return False, f"No desktop shortcut mapped for '{action}'."
+
+        # If we just navigated directly to a track/playlist URI, Enter activates focused track/play;
+        # Space toggles playback cleanly once loaded.
+        if action == "play" and uri_used and uri_used.startswith(("spotify:track:", "spotify:playlist:")):
+            keys = "{ENTER}"
+
+        script = _PS_SPOTIFY_SHORTCUT_TEMPLATE.replace("__KEYS__", keys)
+        try:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", script],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                shell=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                data = json.loads(proc.stdout.strip())
+                if data.get("sent"):
+                    return True, f"Sent Spotify desktop shortcut for '{action}'."
+        except Exception:
+            pass
+
+        vk = _WIN_MEDIA_VK.get(action)
+        if vk is not None:
+            try:
+                ctypes.windll.user32.keybd_event(vk, 0, 0, 0)
+                ctypes.windll.user32.keybd_event(vk, 0, 0x0002, 0)
+                return True, f"Sent Windows media key for '{action}'."
+            except Exception as exc:
+                return False, f"Failed to send media key: {exc}"
+        return False, f"Could not focus Spotify window for '{action}'."
+
     def send_media_session_command(self, action: str) -> tuple[bool, str]:
-        """Send a playback command through Windows GSMTC, falling back to media key if needed."""
+        """Send a playback command strictly to Spotify's Windows GSMTC session, falling back to Spotify shortcut/media key."""
         if self._platform != "Windows":
             return False, "Windows media-session control is only available on Windows 10/11."
 
@@ -357,22 +434,12 @@ class SpotifyController:
                 )
                 if proc.returncode == 0 and proc.stdout.strip():
                     data = json.loads(proc.stdout.strip())
-                    if data.get("invoked"):
-                        return True, f"Sent '{action}' directly to Windows media session ({data.get('source_app_id')})."
+                    if data.get("is_spotify") and data.get("invoked"):
+                        return True, f"Sent '{action}' directly to Spotify media session."
             except Exception:
                 pass
 
-        # Fallback to Windows virtual media key
-        vk = _WIN_MEDIA_VK.get(action)
-        if vk is not None:
-            try:
-                ctypes.windll.user32.keybd_event(vk, 0, 0, 0)
-                ctypes.windll.user32.keybd_event(vk, 0, 0x0002, 0)
-                return True, f"Sent Windows media key for '{action}'."
-            except Exception as exc:
-                return False, f"Failed to send Windows media key: {exc}"
-
-        return False, f"Unsupported media-session command '{action}'."
+        return self.trigger_spotify_desktop_shortcut(action)
 
     def adjust_volume(self, action: str, steps: int = 2) -> dict[str, Any]:
         steps = max(1, min(10, int(steps)))
@@ -534,6 +601,28 @@ class SpotifyController:
                 volume_percent=volume_percent,
                 device=device,
             )
+            # If Spotify Connect reported no active device, auto-launch Spotify desktop and retry Web API once
+            if (
+                api_res is not None
+                and not api_res.get("ok")
+                and api_res.get("error_code") == "no_active_device"
+                and self._platform == "Windows"
+            ):
+                local_install = self.detect_installation()
+                if local_install.installed and not self.is_spotify_running():
+                    launched, _ = self.launch_spotify(local_install)
+                    if launched:
+                        self._sleep(2.2)
+                        retry_res = self._execute_via_web_api(
+                            act=act,
+                            query=effective_query,
+                            steps=steps,
+                            volume_percent=volume_percent,
+                            device=device,
+                        )
+                        if retry_res is not None:
+                            api_res = retry_res
+
             if api_res is not None:
                 if api_res.get("ok") or not api_res.get("fallback_recommended", False):
                     return api_res
@@ -655,16 +744,15 @@ class SpotifyController:
                         "playback_verified": False,
                         "detail": uri_detail,
                     }
-                self._sleep(0.8)
+                # Give Spotify Desktop enough time to render the navigated track/playlist/search view
+                self._sleep(1.8)
 
-        # Step 3: Trigger Windows media session command for playback/transport
+        # Step 3: Trigger Windows Spotify media session command for playback/transport
         before_state = self.query_media_session()
         cmd_action = act
         if act in ("play_song", "play_artist", "play_playlist", "play_liked", "play_favourite"):
             cmd_action = "play"
 
-        # Avoid toggling off if user asked to play/resume and Spotify is ALREADY verified Playing
-        # (except when navigating to a new search/playlist URI).
         cmd_sent = False
         cmd_detail = ""
         if cmd_action in ("play", "resume") and before_state.verified and before_state.playback_status == "Playing" and not uri_used:
@@ -675,19 +763,85 @@ class SpotifyController:
             cmd_detail = f"Spotify is already {before_state.playback_status.lower()}."
         else:
             cmd_sent, cmd_detail = self.send_media_session_command(cmd_action)
-            self._sleep(0.6)
+            self._sleep(0.7)
 
-        # Step 4: Verify actual playback state via Windows GSMTC
+        # Step 4: Verify actual Spotify playback state via Windows GSMTC, retrying with foreground shortcut if needed
         after_state = self.query_media_session()
         is_playing = after_state.verified and after_state.playback_status == "Playing"
         is_paused = after_state.verified and after_state.playback_status in ("Paused", "Stopped")
 
+        if cmd_action in ("play", "resume") and not is_playing and self._platform == "Windows":
+            # Retry once by focusing Spotify Desktop and sending Enter/Space play trigger
+            retry_ok, retry_detail = self.trigger_spotify_desktop_shortcut("play", uri_used=uri_used)
+            if retry_ok:
+                cmd_sent = True
+                cmd_detail = retry_detail
+                self._sleep(0.8)
+                after_state = self.query_media_session()
+                is_playing = after_state.verified and after_state.playback_status == "Playing"
+                if not is_playing and uri_used:
+                    # Second gentle fallback: Space toggles play on focused Spotify playlist/track views
+                    self.trigger_spotify_desktop_shortcut("resume", uri_used=None)
+                    self._sleep(0.7)
+                    after_state = self.query_media_session()
+                    is_playing = after_state.verified and after_state.playback_status == "Playing"
+
+        if cmd_action in ("next", "previous"):
+            track_changed = (
+                after_state.verified
+                and (
+                    after_state.title != before_state.title
+                    or after_state.artist != before_state.artist
+                )
+            )
+            if not track_changed and self._platform == "Windows":
+                # Retry directly on Spotify window via Ctrl+Right / Ctrl+Left
+                retry_ok, retry_detail = self.trigger_spotify_desktop_shortcut(cmd_action)
+                if retry_ok:
+                    cmd_sent = True
+                    cmd_detail = retry_detail
+                    self._sleep(0.7)
+                    after_state = self.query_media_session()
+                    is_playing = after_state.verified and after_state.playback_status == "Playing"
+                    track_changed = (
+                        after_state.verified
+                        and (
+                            after_state.title != before_state.title
+                            or after_state.artist != before_state.artist
+                        )
+                    )
+
+            verified_skip = track_changed or (not before_state.title and after_state.verified and is_playing)
+            track_desc = (
+                f"{after_state.title}" + (f" by {after_state.artist}" if after_state.artist else "")
+                if after_state.title
+                else ""
+            )
+            if verified_skip:
+                detail = f"Skipped to {track_desc}." if track_desc else f"Skipped to the {cmd_action} track."
+            else:
+                detail = f"Could not switch to the {cmd_action} track on Spotify."
+            return self._attach_fallback(
+                {
+                    "source_type": "local_system",
+                    "action": act,
+                    "installed": True,
+                    "opened": opened,
+                    "command_sent": cmd_sent,
+                    "playback_started": is_playing,
+                    "playback_verified": bool(verified_skip),
+                    "media_session": after_state.to_dict(),
+                    "detail": detail,
+                },
+                web_fallback_reason,
+            )
+
         if cmd_action in ("pause", "stop"):
             verified_ok = is_paused
             detail = (
-                f"Verified Spotify playback is now {after_state.playback_status.lower()}."
+                "Paused Spotify."
                 if verified_ok
-                else f"Sent pause command ({cmd_detail}), but playback state could not be verified as paused (current state: {after_state.playback_status})."
+                else f"Sent pause command, but Spotify did not confirm paused state (status: {after_state.playback_status})."
             )
             return self._attach_fallback(
                 {
@@ -704,39 +858,6 @@ class SpotifyController:
                 web_fallback_reason,
             )
 
-        if cmd_action in ("next", "previous"):
-            track_changed = (
-                after_state.verified
-                and (
-                    after_state.title != before_state.title
-                    or after_state.artist != before_state.artist
-                )
-            )
-            now_playing_text = (
-                f" Now playing: {after_state.title}" + (f" by {after_state.artist}" if after_state.artist else "")
-                if after_state.title
-                else ""
-            )
-            detail = (
-                f"Skipped to the {'next' if cmd_action == 'next' else 'previous'} track.{now_playing_text}"
-                if (track_changed or is_playing)
-                else f"Sent '{cmd_action}' track command ({cmd_detail}), but Windows did not confirm a track change yet."
-            )
-            return self._attach_fallback(
-                {
-                    "source_type": "local_system",
-                    "action": act,
-                    "installed": True,
-                    "opened": opened,
-                    "command_sent": cmd_sent,
-                    "playback_started": is_playing,
-                    "playback_verified": bool(track_changed or is_playing),
-                    "media_session": after_state.to_dict(),
-                    "detail": detail,
-                },
-                web_fallback_reason,
-            )
-
         # Play / Resume / Content URI verification — NEVER claim playing unless verified!
         track_desc = (
             f"{after_state.title}" + (f" by {after_state.artist}" if after_state.artist else "")
@@ -744,32 +865,22 @@ class SpotifyController:
             else ""
         )
         if is_playing:
-            if uri_used and uri_used.startswith("spotify:search:"):
-                detail = (
-                    f"Opened Spotify search for '{target_label}'. "
-                    f"Spotify is currently playing{f': {track_desc}' if track_desc else ''}. "
-                    "(Note: Spotify search URIs open results in the app; if a different track was already queued, click the desired match in Spotify.)"
-                )
+            if track_desc:
+                detail = f"Now playing {track_desc} (verified playing)."
             elif target_label:
-                detail = (
-                    f"Spotify is open and verified playing"
-                    f"{f': {track_desc}' if track_desc else ''} (requested: {target_label})."
-                )
+                detail = f"Now playing {target_label} (verified playing)."
             else:
-                detail = f"Spotify is open and verified playing{f': {track_desc}' if track_desc else ''}."
+                detail = "Spotify is now verified playing."
         else:
-            if uri_used:
+            if target_label:
                 detail = (
-                    f"Spotify opened and navigated to '{uri_used}' for '{target_label}', "
-                    f"but playback is NOT verified as Playing (status: {after_state.playback_status}). "
-                    "Spotify's local URI handler opens the view without always auto-starting audio — "
-                    "click Play in Spotify if audio did not start."
+                    f"Opened Spotify for '{target_label}', but could not verify that playback started "
+                    f"(status: {after_state.playback_status}). Click Play in Spotify if audio did not start."
                 )
             else:
                 detail = (
-                    f"Spotify is open ({launch_detail}), and a play command was sent ({cmd_detail}), "
-                    f"but Windows could not verify that audio playback started (status: {after_state.playback_status}). "
-                    "Make sure a track is queued in Spotify and an audio output device is active."
+                    f"Opened Spotify, but could not verify that audio playback started "
+                    f"(status: {after_state.playback_status})."
                 )
 
         return self._attach_fallback(

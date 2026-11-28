@@ -27,26 +27,55 @@ from typing import Any
 
 from voice.wake_word import VoiceComponentStatus
 
-_FENCED_CODE_RE = re.compile(r"```[\s\S]*?```", re.MULTILINE)
+_TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call\b[\s\S]*?(?:</tool_call>|$)", re.I)
+_FENCED_CODE_RE = re.compile(r"```([a-zA-Z0-9_+-]*)[\s\S]*?```", re.MULTILINE)
+_UNCLOSED_FENCE_RE = re.compile(r"```[a-zA-Z0-9_+-]*[\s\S]*$", re.MULTILINE)
+_JSON_OBJECT_RE = re.compile(r"\{[\s\S]*?\"[\w-]+\"\s*:[\s\S]*?\}")
+_URL_OR_URI_RE = re.compile(r"(?:https?://\S+|spotify:\S+)", re.I)
 _INLINE_CODE_RE = re.compile(r"`([^`]+)`")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 _MD_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+", re.MULTILINE)
 _MD_BULLET_RE = re.compile(r"^\s*[-*•]\s+", re.MULTILINE)
 _MD_EMPHASIS_RE = re.compile(r"(\*\*|__|\*|_|~~)")
+_SPOKEN_META_NOTES_RE = re.compile(
+    r"\s*\((?:verified playing|Remembered permission[^)]*|Local Windows fallback[^)]*|live local telemetry|live nvidia-smi telemetry|retrieved online[^)]*)\)",
+    re.I,
+)
+_BARE_CODE_LANG_RE = re.compile(
+    r"^\s*(?:json|yaml|yml|bash|sh|powershell|python|py|javascript|js|typescript|ts|html|css|xml|sql)\s*$",
+    re.I,
+)
+
+
+def _replace_fenced_block(match: re.Match[str]) -> str:
+    lang = (match.group(1) or "").strip().lower()
+    body = match.group(0)
+    # Never announce JSON / tool payloads or raw structured data in speech
+    if lang in ("json", "yaml", "yml", "xml", "toml") or '"tool"' in body or '"arguments"' in body:
+        return " "
+    return " I have included a code snippet in the chat. "
 
 
 def strip_markdown_for_speech(text: str) -> str:
-    """Remove markdown syntax and omit code blocks before sending text to TTS."""
+    """Remove markdown, code fences, JSON/tool payloads, and URLs before sending text to TTS."""
     if not text:
         return ""
-    cleaned = _FENCED_CODE_RE.sub(" I have included a code snippet in the chat. ", text)
+    cleaned = _TOOL_CALL_BLOCK_RE.sub(" ", text)
+    cleaned = _FENCED_CODE_RE.sub(_replace_fenced_block, cleaned)
+    cleaned = _UNCLOSED_FENCE_RE.sub(" ", cleaned)
+    cleaned = _JSON_OBJECT_RE.sub(" ", cleaned)
     cleaned = _MD_LINK_RE.sub(r"\1", cleaned)
+    cleaned = _URL_OR_URI_RE.sub(" ", cleaned)
+    cleaned = _SPOKEN_META_NOTES_RE.sub("", cleaned)
     cleaned = _INLINE_CODE_RE.sub(r"\1", cleaned)
+    cleaned = cleaned.replace("`", "")
     cleaned = _MD_HEADING_RE.sub("", cleaned)
     cleaned = _MD_BULLET_RE.sub("", cleaned)
     cleaned = _MD_EMPHASIS_RE.sub("", cleaned)
     cleaned = re.sub(r"^\s*>\s*", "", cleaned, flags=re.MULTILINE)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if _BARE_CODE_LANG_RE.match(cleaned):
+        return ""
     return cleaned
 
 

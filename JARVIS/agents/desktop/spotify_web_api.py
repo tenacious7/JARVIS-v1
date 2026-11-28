@@ -742,10 +742,10 @@ class SpotifyWebAPIClient:
         )
         dev_name = (pb.get("device") or device).get("name", "Spotify")
         if is_playing:
-            detail = f"Verified Spotify is playing {track_desc} on {dev_name}."
+            detail = f"Now playing {track_desc}."
         else:
             detail = (
-                f"Sent playback request for '{requested_label}' to {dev_name}, "
+                f"Requested '{requested_label}' on {dev_name}, "
                 f"but Spotify did not confirm active playback (status: {pb['playback_status']})."
             )
         return {
@@ -976,7 +976,7 @@ class SpotifyWebAPIClient:
                 "playback_verified": verified,
                 "playback": after,
                 "detail": (
-                    "Verified Spotify playback is now paused."
+                    "Paused Spotify."
                     if verified
                     else "Sent pause request, but Spotify still reports active playback."
                 ),
@@ -1023,17 +1023,20 @@ class SpotifyWebAPIClient:
                 sp.previous_track(device_id=target_dev["id"])
             self._sleep(0.4)
             after = self._normalize_playback(sp.current_playback())
-            changed = bool(after["track_uri"] and after["track_uri"] != before["track_uri"])
-            verified = changed or after["is_playing"]
+            changed = bool(
+                (after["track_uri"] and after["track_uri"] != before["track_uri"])
+                or (after["track_title"] and after["track_title"] != before["track_title"])
+            )
+            verified = changed or (not before["track_uri"] and not before["track_title"] and after["is_playing"])
             track_desc = (
                 f"{after['track_title']}" + (f" by {after['artist']}" if after["artist"] else "")
                 if after["track_title"]
                 else ""
             )
             detail = (
-                f"Skipped to the {action} track." + (f" Now playing: {track_desc}." if track_desc else "")
+                (f"Skipped to {track_desc}." if track_desc else f"Skipped to the {action} track.")
                 if verified
-                else f"Sent '{action}' track command, but Spotify did not confirm a track change."
+                else f"Could not switch to the {action} track on Spotify."
             )
             return {
                 "source_type": "spotify_web_api",
@@ -1096,9 +1099,9 @@ class SpotifyWebAPIClient:
                 "device": target_dev,
                 "playback_verified": verified,
                 "detail": (
-                    f"Set Spotify volume on '{target_dev['name']}' to {verified_vol}%."
+                    f"Spotify volume set to {verified_vol}%."
                     if verified
-                    else f"Requested Spotify volume {target_vol}% on '{target_dev['name']}', current reported volume is {verified_vol}%."
+                    else f"Requested Spotify volume {target_vol}%, current volume is {verified_vol}%."
                 ),
             }
         except Exception as exc:
