@@ -44,9 +44,9 @@ def witty_cancel_reply(scope_label: str) -> str:
     return _pick(
         "cancel",
         (
-            f"Stood down—skipped {scope_label.lower()}.",
+            f"Cancelled—stood down on {scope_label.lower()}.",
             f"Cancelled. Leaving {scope_label.lower()} untouched.",
-            "Consider it forgotten. Cancelled.",
+            "Cancelled—consider it forgotten.",
         ),
     )
 

@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from agents import BaseAgentPlugin
+from agents.utilities.ascii_draw_tool import run_ascii_draw
 from mcp.tool_registry import ToolDefinition
 from security.permission_manager import PermissionTier
 
@@ -351,6 +352,26 @@ class UtilitiesAgentPlugin(BaseAgentPlugin):
                 source="builtin",
                 handler=self._tool_clipboard,
             ),
+            ToolDefinition(
+                name="ascii_draw",
+                description=(
+                    "Create ASCII/Unicode boxes, filled boxes, aligned tables, tree diagrams, flowcharts, "
+                    "and block banners (adapted from Nokse22/ascii-draw)."
+                ),
+                parameters={
+                    "mode": {"type": "string", "required": True},
+                    "text": {"type": "string", "required": False},
+                    "style": {"type": "string", "required": False},
+                    "direction": {"type": "string", "required": False},
+                    "fill_char": {"type": "string", "required": False},
+                    "divided": {"type": "string", "required": False},
+                    "nodes": {"type": "array", "required": False},
+                    "rows": {"type": "array", "required": False},
+                },
+                permission_tier=PermissionTier.READ_ONLY,
+                source="ascii-draw-adapted",
+                handler=self._tool_ascii_draw,
+            ),
         ]
 
     # ------------------------------------------------------------------
@@ -669,3 +690,6 @@ class UtilitiesAgentPlugin(BaseAgentPlugin):
             }
 
         raise ValueError(f"Unsupported clipboard action '{action}'. Use 'read' or 'write'.")
+
+    def _tool_ascii_draw(self, args: dict[str, Any]) -> dict[str, Any]:
+        return run_ascii_draw(args)

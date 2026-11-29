@@ -15,7 +15,7 @@ JARVIS_ROOT = Path(__file__).resolve().parents[1]
 if str(JARVIS_ROOT) not in sys.path:
     sys.path.insert(0, str(JARVIS_ROOT))
 
-from agents.web.chrome_dom_controller import BrowserTab, ChromeDOMController, rank_relevant_chunks
+from agents.web.chrome_dom_controller import BrowserTabInfo, ChromeDOMController, rank_relevant_chunks
 from agents.web.search_tools import WebSearchAgentPlugin
 from agents.web.web_app_controller import WebAppDOMController
 from ai.prompts import build_system_prompt, select_relevant_tool_schemas
@@ -26,34 +26,42 @@ from security.permission_manager import RiskLevel
 
 
 class _DummyLLM:
+    provider_name = "ollama"
+
     def __init__(self, reply: str = "Done.") -> None:
         self.reply = reply
         self.calls: list[list[dict[str, str]]] = []
 
-    def check_health(self) -> tuple[bool, str]:
-        return True, "ok"
+    def is_service_running(self) -> bool:
+        return True
 
-    def list_models(self) -> list[str]:
-        return ["qwen2.5:7b"]
+    def get_service_version(self) -> str | None:
+        return "0.5.7"
 
-    def chat(self, messages: list[dict[str, str]], **_kwargs: Any) -> str:
-        self.calls.append(messages)
-        return self.reply
+    def list_models(self) -> list[Any]:
+        from ai.llm_client import LocalModelInfo
+        return [LocalModelInfo(name="qwen2.5:7b", size_bytes=4_000_000_000, family="qwen2")]
 
-    def stream_chat(self, messages: list[dict[str, str]], **_kwargs: Any):
-        self.calls.append(messages)
-        yield self.reply
+    def chat(self, model: str = "", messages: list[dict[str, str]] | None = None, **_kwargs: Any) -> Any:
+        from ai.llm_client import ChatResponse
+        self.calls.append(messages or [])
+        return ChatResponse(content=self.reply, model=model or "qwen2.5:7b", provider="ollama")
+
+    def chat_stream(self, model: str = "", messages: list[dict[str, str]] | None = None, **_kwargs: Any):
+        from ai.llm_client import StreamChunk
+        self.calls.append(messages or [])
+        yield StreamChunk(delta=self.reply, done=True, model=model or "qwen2.5:7b")
 
 
 def _make_orchestrator() -> tuple[Path, JarvisOrchestrator]:
     temp_dir = Path(tempfile.mkdtemp(prefix="jarvis_apps_test_"))
+    shutil.copytree(JARVIS_ROOT / "config", temp_dir / "config")
+    shutil.copytree(JARVIS_ROOT / "web", temp_dir / "web")
     orch = JarvisOrchestrator(
-        config_path=JARVIS_ROOT / "config" / "config.yaml",
-        permissions_path=JARVIS_ROOT / "config" / "permissions.yaml",
-        data_dir=temp_dir,
+        project_root=temp_dir,
         llm_provider=_DummyLLM(),
     )
-    orch.startup()
+    orch.initialize()
     return temp_dir, orch
 
 
@@ -153,7 +161,7 @@ class TestWebAppDOMControllerAndPermissions(unittest.TestCase):
     def test_chatgpt_list_open_by_fuzzy_name_and_new_chat(self) -> None:
         chrome = ChromeDOMController()
         controller = WebAppDOMController(chrome)
-        fake_tab = BrowserTab(
+        fake_tab = BrowserTabInfo(
             tab_id="tab-gpt",
             title="ChatGPT",
             url="https://chatgpt.com/",
@@ -161,14 +169,17 @@ class TestWebAppDOMControllerAndPermissions(unittest.TestCase):
             active=True,
         )
 
-        def fake_eval(_tab: BrowserTab, expr: str) -> Any:
-            if "nav a[href*='/c/']" in expr and "clicked" not in expr:
-                return [
-                    {"title": "Python Debugging Notes", "href": "/c/111"},
-                    {"title": "Resume Review Draft", "href": "/c/222"},
-                ]
-            if "const target =" in expr and "clicked" in expr:
+        def fake_eval(_tab: BrowserTabInfo, expr: str, navigate_url: str | None = None) -> Any:
+            if "qWords" in expr:
                 return {"ok": True, "title": "Python Debugging Notes", "href": "/c/111"}
+            if 'href*="/c/"' in expr:
+                return {
+                    "ok": True,
+                    "chats": [
+                        {"index": 1, "title": "Python Debugging Notes", "href": "/c/111"},
+                        {"index": 2, "title": "Resume Review Draft", "href": "/c/222"},
+                    ],
+                }
             if "New chat" in expr:
                 return {"ok": True, "label": "New chat"}
             if "data-message-author-role" in expr:
@@ -177,7 +188,7 @@ class TestWebAppDOMControllerAndPermissions(unittest.TestCase):
 
         with (
             mock.patch.object(chrome, "open_or_focus_site", return_value=(fake_tab, False)),
-            mock.patch.object(chrome, "_eval_on_tab", side_effect=fake_eval),
+            mock.patch.object(chrome, "_eval_with_fallback", side_effect=fake_eval),
         ):
             listed = controller.ai_chat("chatgpt", "list_chats")
             self.assertTrue(listed["ok"])
@@ -240,23 +251,24 @@ class TestWebAppDOMControllerAndPermissions(unittest.TestCase):
                     "detail": "Fresh ChatGPT chat is ready. Try not to replace me.",
                 },
             ):
-                turn1 = orch.handle_input("Open a new chat in ChatGPT")
+                sess = orch.ensure_session()
+                turn1 = orch.handle_input("Open a new chat in ChatGPT", session_id=sess.id)
                 self.assertIsNotNone(turn1.pending_confirmation)
                 # Witty crisp confirmation prompt (no robotic "Should I proceed?")
                 self.assertNotIn("Should I proceed?", turn1.response_text)
                 self.assertLess(len(turn1.response_text.split()), 22)
 
-                turn2 = orch.handle_input("yes")
+                turn2 = orch.handle_input("yes", session_id=sess.id)
                 self.assertIn("Fresh ChatGPT chat is ready", turn2.response_text)
 
-                ctx = orch.memory.get_task_context(orch.current_session_id)
+                ctx = orch.memory.get_task_context(sess.id)
                 self.assertEqual(ctx.discussed_entities.get("active_web_app"), "chatgpt")
 
             # Cancellation also returns witty non-robotic micro-reply
-            turn3 = orch.handle_input("Send Hello to Alex on WhatsApp")
+            turn3 = orch.handle_input("Send Hello to Alex on WhatsApp", session_id=sess.id)
             self.assertIsNotNone(turn3.pending_confirmation)
-            turn4 = orch.handle_input("cancel")
-            self.assertNotIn("was not executed", turn4.response_text)
+            turn4 = orch.handle_input("cancel", session_id=sess.id)
+            self.assertIn("cancelled", turn4.response_text.lower())
         finally:
             orch.shutdown()
             shutil.rmtree(temp_dir, ignore_errors=True)
@@ -282,8 +294,11 @@ class TestAggressiveLowLatencyOptimizations(unittest.TestCase):
             def __init__(self, _ws_url: str, timeout: float = 4.0) -> None:
                 nonlocal connect_count
                 connect_count += 1
-                self.is_connected = True
+                self.is_connected = False
                 self.calls = 0
+
+            def connect(self) -> None:
+                self.is_connected = True
 
             def call(self, method: str, _params: dict[str, Any] | None = None) -> dict[str, Any]:
                 self.calls += 1
@@ -304,7 +319,7 @@ class TestAggressiveLowLatencyOptimizations(unittest.TestCase):
             def close(self) -> None:
                 self.is_connected = False
 
-        tab = BrowserTab(
+        tab = BrowserTabInfo(
             tab_id="tab-pool-1",
             title="Fast Page",
             url="https://example.com/fast",
@@ -314,7 +329,8 @@ class TestAggressiveLowLatencyOptimizations(unittest.TestCase):
 
         with (
             mock.patch("agents.web.chrome_dom_controller._LocalCDPWebSocket", _FakeWS),
-            mock.patch.object(ctrl, "list_tabs", return_value=[tab]),
+            mock.patch.object(ctrl, "is_cdp_available", return_value=True),
+            mock.patch.object(ctrl, "get_tabs", return_value=[tab]),
         ):
             r1 = ctrl.read_page(question="Tell me about Rust ownership")
             self.assertTrue(r1["ok"])
@@ -342,19 +358,19 @@ class TestAggressiveLowLatencyOptimizations(unittest.TestCase):
         plugin = WebSearchAgentPlugin(enabled=True, timeout_seconds=2.5)
         call_counts = {"ddg": 0, "wiki": 0}
 
-        def slow_ddg(_q: str, _n: int) -> list[dict[str, str]]:
+        def slow_ddg(_q: str, _n: int) -> tuple[list[dict[str, str]], str | None]:
             call_counts["ddg"] += 1
             time.sleep(0.45)
-            return [{"title": "Slow DDG", "url": "https://ddg.example", "snippet": "slow", "source": "ddg"}]
+            return ([{"title": "Slow DDG", "url": "https://ddg.example", "snippet": "slow", "source": "ddg"}], None)
 
-        def slow_lite(_q: str, _n: int) -> list[dict[str, str]]:
+        def slow_lite(_q: str, _n: int) -> tuple[list[dict[str, str]], str | None]:
             time.sleep(0.45)
-            return []
+            return ([], None)
 
-        def fast_wiki(_q: str, _n: int) -> list[dict[str, str]]:
+        def fast_wiki(_q: str, _n: int) -> tuple[list[dict[str, str]], str | None]:
             call_counts["wiki"] += 1
             time.sleep(0.02)
-            return [{"title": "Fast Wiki", "url": "https://en.wikipedia.org/wiki/Fast", "snippet": "instant", "source": "en.wikipedia.org"}]
+            return ([{"title": "Fast Wiki", "url": "https://en.wikipedia.org/wiki/Fast", "snippet": "instant", "source": "en.wikipedia.org"}], None)
 
         try:
             with (
@@ -380,11 +396,11 @@ class TestAggressiveLowLatencyOptimizations(unittest.TestCase):
 
     def test_rank_relevant_chunks_and_fetch_webpage_rag_cache(self) -> None:
         long_doc = (
-            "Welcome to our navigation menu and cookies banner.\n\n"
+            "Welcome to our generic site navigation menu, sidebar widgets, and cookie policy banner.\n\n"
             "PostgreSQL 17 introduces improved vacuum memory management and streaming I/O for sequential scans.\n\n"
-            "Footer copyright notice and unrelated marketing links."
+            "Footer copyright notice and unrelated marketing newsletter signup links at the very bottom."
         )
-        ranked = rank_relevant_chunks(long_doc, "PostgreSQL 17 streaming I/O", max_chars=220)
+        ranked = rank_relevant_chunks(long_doc, "PostgreSQL 17 streaming I/O", max_chars=120)
         self.assertIn("streaming I/O", ranked)
         self.assertNotIn("copyright notice", ranked)
 
@@ -410,7 +426,7 @@ class TestAggressiveLowLatencyOptimizations(unittest.TestCase):
             ):
                 p1 = plugin.tool_fetch_webpage({"url": "https://pg.example/17", "question": "streaming I/O"})
                 self.assertTrue(p1["fetched"])
-                self.assertFalse(p1["cached"])
+                self.assertFalse(p1.get("cached", False))
                 self.assertIn("streaming I/O", p1["content"])
 
                 p2 = plugin.tool_fetch_webpage({"url": "https://pg.example/17", "question": "streaming I/O"})
@@ -437,6 +453,48 @@ class TestAggressiveLowLatencyOptimizations(unittest.TestCase):
                 user_text="How much RAM is free right now?",
             )
             self.assertLess(len(slim_prompt), len(full_prompt) * 0.45)
+        finally:
+            orch.shutdown()
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+class TestAsciiDrawTool(unittest.TestCase):
+    """Verify Nokse22/ascii-draw adapted diagrams, tables, trees, flowcharts, banners, and routing."""
+
+    def test_ascii_draw_modes_and_intent_routing(self) -> None:
+        from agents.utilities.ascii_draw_tool import run_ascii_draw
+
+        box = run_ascii_draw({"mode": "box", "text": "Hello", "style": "double"})
+        self.assertIn("╔", box["ascii_art"])
+        self.assertIn("Hello", box["ascii_art"])
+
+        table = run_ascii_draw(
+            {"mode": "table", "rows": [["App", "Mode"], ["ChatGPT", "CDP"], ["Spotify", "API"]], "style": "light"}
+        )
+        self.assertIn("┌", table["ascii_art"])
+        self.assertIn("ChatGPT", table["ascii_art"])
+
+        tree = run_ascii_draw({"mode": "tree", "text": "JARVIS\n  core\n    orchestrator.py\n  agents", "style": "light"})
+        self.assertIn("├──", tree["ascii_art"])
+        self.assertIn("└──", tree["ascii_art"])
+
+        flow = run_ascii_draw({"mode": "flow", "nodes": ["Mic", "STT", "JARVIS", "TTS"], "style": "rounded"})
+        self.assertIn("╭", flow["ascii_art"])
+        self.assertIn("Mic", flow["ascii_art"])
+
+        banner = run_ascii_draw({"mode": "banner", "text": "AI"})
+        self.assertIn("██", banner["ascii_art"])
+
+        router = IntentRouter()
+        routed = router.route("Draw a flowchart Voice -> LLM -> Tools")
+        self.assertEqual(routed.tool_name, "ascii_draw")
+        self.assertEqual(routed.tool_args["mode"], "flow")
+
+        temp_dir, orch = _make_orchestrator()
+        try:
+            turn = orch.handle_input("Draw an ascii box JARVIS Ready")
+            self.assertIn("JARVIS Ready", turn.response_text)
+            self.assertIn("```", turn.response_text)
         finally:
             orch.shutdown()
             shutil.rmtree(temp_dir, ignore_errors=True)

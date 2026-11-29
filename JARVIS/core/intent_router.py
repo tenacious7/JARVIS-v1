@@ -400,6 +400,10 @@ _CLIPBOARD_READ_RE = re.compile(
     r"^\s*(?:please\s+)?(?:read|show|check|what(?:'s|\s+is)\s+(?:on|in))\s+(?:my\s+)?clipboard\s*\??\s*$",
     re.I,
 )
+_ASCII_DRAW_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:ascii[\s_-]?draw|draw\s+(?:an?\s+)?(?:ascii\s+)?(box|filled\s+box|rectangle|table|tree|flowchart|diagram|banner))\s*(?::|for|of|with|around)?\s*(.+?)\s*$",
+    re.I,
+)
 
 
 class IntentRouter:
@@ -1337,6 +1341,21 @@ class IntentRouter:
                 raw_text=text,
                 tool_name="clipboard_tool",
                 tool_args={"action": "read"},
+            )
+
+        m_ascii = _ASCII_DRAW_RE.match(text)
+        if m_ascii:
+            kind = (m_ascii.group(1) or "box").strip().lower().replace(" ", "_")
+            if kind in ("diagram", "flowchart"):
+                kind = "flow"
+            elif kind == "rectangle":
+                kind = "box"
+            payload = m_ascii.group(2).strip()
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="ascii_draw",
+                tool_args={"mode": kind, "text": payload},
             )
 
         m_app = _OPEN_APP_RE.match(text)

@@ -1657,6 +1657,8 @@ class JarvisOrchestrator:
             return f"Notes ({tool_args.get('action') or 'list'})"
         if tool_name == "clipboard_tool":
             return "Reading clipboard" if str(tool_args.get("action") or "read").lower() == "read" else "Copying to clipboard"
+        if tool_name == "ascii_draw":
+            return f"Drawing ASCII {tool_args.get('mode') or 'diagram'}"
         if tool_name == "list_chrome_profiles":
             return "Listing Chrome profiles"
         if tool_name == "browser_open_chrome":
@@ -2234,6 +2236,10 @@ class JarvisOrchestrator:
             detail = str(output.get("detail") or "").strip()
             if detail:
                 return detail
+        if tool_name == "ascii_draw":
+            art = str(output.get("ascii_art") or "").rstrip()
+            if art:
+                return f"Here you go:\n```text\n{art}\n```"
         detail = str(output.get("detail") or "").strip()
         if detail:
             return detail

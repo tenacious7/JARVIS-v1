@@ -26,7 +26,7 @@ _DOMAIN_KEYWORDS: dict[str, tuple[str, ...]] = {
         "chrome", "browser", "tab", "profile", "page", "click", "scroll", "type", "website", "url",
         "chatgpt", "gpt", "gemini", "youtube", "gmail", "mail", "email", "drive", "whatsapp", "discord", "chat", "message", "video",
     ),
-    "utilities": ("weather", "news", "headline", "calculate", "math", "convert", "unit", "note", "clipboard", "monitor"),
+    "utilities": ("weather", "news", "headline", "calculate", "math", "convert", "unit", "note", "clipboard", "monitor", "ascii", "draw", "diagram", "flowchart", "box", "table", "tree", "banner"),
 }
 
 _DOMAIN_TOOLS: dict[str, frozenset[str]] = {
@@ -50,7 +50,7 @@ _DOMAIN_TOOLS: dict[str, frozenset[str]] = {
             "browser_click", "browser_type", "browser_scroll", "ai_chat_control", "web_app_control", "open_website",
         }
     ),
-    "utilities": frozenset({"calculator", "get_weather", "get_world_news", "convert_units", "manage_notes", "clipboard_tool", "open_world_monitor"}),
+    "utilities": frozenset({"calculator", "get_weather", "get_world_news", "convert_units", "manage_notes", "clipboard_tool", "open_world_monitor", "ascii_draw"}),
 }
 
 

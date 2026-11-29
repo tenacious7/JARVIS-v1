@@ -40,6 +40,7 @@ tool_policies:
   list_chrome_profiles: "read_only"
   browser_list_tabs: "read_only"
   browser_read_page: "read_only"
+  ascii_draw: "read_only"
 
   # Guarded actions — evaluated by risk level & scoped persistent consent
   open_application: "requires_confirmation"

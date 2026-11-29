@@ -459,6 +459,7 @@ class TestAllRegisteredToolsExecution(unittest.TestCase):
             "convert_units": {"value": 10, "from_unit": "km", "to_unit": "miles"},
             "manage_notes": {"action": "list"},
             "clipboard_tool": {"action": "write", "text": "jarvis clipboard test"},
+            "ascii_draw": {"mode": "box", "text": "JARVIS", "style": "rounded"},
             # Chrome DOM browser automation (11 tools)
             "list_chrome_profiles": {},
             "browser_open_chrome": {"profile": "Default"},
@@ -551,6 +552,7 @@ class TestAllRegisteredToolsExecution(unittest.TestCase):
                 "convert_units",
                 "manage_notes",
                 "clipboard_tool",
+                "ascii_draw",
                 "list_chrome_profiles",
                 "browser_open_chrome",
                 "browser_list_tabs",
