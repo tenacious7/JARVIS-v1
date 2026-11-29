@@ -459,6 +459,21 @@ class TestAllRegisteredToolsExecution(unittest.TestCase):
             "convert_units": {"value": 10, "from_unit": "km", "to_unit": "miles"},
             "manage_notes": {"action": "list"},
             "clipboard_tool": {"action": "write", "text": "jarvis clipboard test"},
+            # Chrome DOM browser automation (11 tools)
+            "list_chrome_profiles": {},
+            "browser_open_chrome": {"profile": "Default"},
+            "browser_list_tabs": {},
+            "browser_new_tab": {"url": "https://example.com"},
+            "browser_switch_tab": {"target": "1"},
+            "browser_close_tab": {"target": "current"},
+            "browser_search": {"query": "FastAPI", "new_tab": True},
+            "browser_read_page": {"question": "What is on this page?"},
+            "browser_click": {"target": "1"},
+            "browser_type": {"text": "hello", "target": "search"},
+            "browser_scroll": {"direction": "down"},
+            "ai_chat_control": {"app": "chatgpt", "action": "open"},
+            "web_app_control": {"app": "youtube", "action": "open"},
+            "desktop_window_control": {"action": "focus", "app_name": "notepad"},
         }
 
         self.assertEqual(set(sample_args.keys()), tool_names, f"Tool mismatch: missing={sorted(tool_names - set(sample_args.keys()))}, extra={sorted(set(sample_args.keys()) - tool_names)}")
@@ -496,6 +511,8 @@ class TestAllRegisteredToolsExecution(unittest.TestCase):
             mock.patch("agents.desktop.desktop_tools.platform.system", return_value="Linux"),
             mock.patch("agents.web.search_tools.validate_public_http_url", return_value=(True, "https://example.com", "")),
             mock.patch("agents.web.search_tools.WebSearchAgentPlugin._http_request", fake_http_request),
+            mock.patch("agents.web.chrome_dom_controller.ChromeDOMController.find_chrome_executable", return_value=None),
+            mock.patch("agents.web.chrome_dom_controller.ChromeDOMController.is_cdp_available", return_value=False),
         ):
             ordered_names = [
                 "list_available_tools",
@@ -534,6 +551,20 @@ class TestAllRegisteredToolsExecution(unittest.TestCase):
                 "convert_units",
                 "manage_notes",
                 "clipboard_tool",
+                "list_chrome_profiles",
+                "browser_open_chrome",
+                "browser_list_tabs",
+                "browser_new_tab",
+                "browser_switch_tab",
+                "browser_close_tab",
+                "browser_search",
+                "browser_read_page",
+                "browser_click",
+                "browser_type",
+                "browser_scroll",
+                "ai_chat_control",
+                "web_app_control",
+                "desktop_window_control",
                 "stop_process",
             ]
 

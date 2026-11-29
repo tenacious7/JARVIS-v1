@@ -37,6 +37,9 @@ tool_policies:
   get_world_news: "read_only"
   convert_units: "read_only"
   manage_notes: "read_only"
+  list_chrome_profiles: "read_only"
+  browser_list_tabs: "read_only"
+  browser_read_page: "read_only"
 
   # Guarded actions — evaluated by risk level & scoped persistent consent
   open_application: "requires_confirmation"
@@ -55,6 +58,17 @@ tool_policies:
   file_write: "requires_confirmation"
   open_world_monitor: "requires_confirmation"
   clipboard_tool: "requires_confirmation"
+  browser_open_chrome: "requires_confirmation"
+  browser_new_tab: "requires_confirmation"
+  browser_switch_tab: "requires_confirmation"
+  browser_close_tab: "requires_confirmation"
+  browser_search: "requires_confirmation"
+  browser_click: "requires_confirmation"
+  browser_scroll: "requires_confirmation"
+  browser_type: "requires_confirmation"
+  ai_chat_control: "requires_confirmation"
+  web_app_control: "requires_confirmation"
+  desktop_window_control: "requires_confirmation"
 
   # Strictly forbidden actions
   shell_execute: "forbidden"
@@ -75,6 +89,16 @@ risk_levels:
   spotify_control: "low"
   open_world_monitor: "low"
   clipboard_tool: "low"
+  browser_open_chrome: "low"
+  browser_new_tab: "low"
+  browser_switch_tab: "low"
+  browser_close_tab: "low"
+  browser_search: "low"
+  browser_click: "low"
+  browser_scroll: "low"
+  ai_chat_control: "low"
+  web_app_control: "low"
+  desktop_window_control: "low"
 
   # LEVEL 2 — MEDIUM RISK
   open_folder: "medium"
@@ -84,6 +108,7 @@ risk_levels:
   move_file: "medium"
   file_write: "medium"
   stop_process: "medium"
+  browser_type: "medium"
 
   # LEVEL 3 — HIGH RISK (never rememberable)
   delete_file: "high"

@@ -60,7 +60,7 @@ _HALLUCINATION_PHRASES = frozenset(
 )
 
 
-def normalize_wav_pcm(wav_bytes: bytes, target_peak: float = 0.72, max_gain: float = 8.0) -> bytes:
+def normalize_wav_pcm(wav_bytes: bytes, target_peak: float = 0.72, max_gain: float = 10.0) -> bytes:
     """Remove DC offset and gently normalize quiet 16-bit mono PCM WAV audio for better Whisper.cpp pickup.
 
     Leaves audio untouched if it is not 16-bit PCM WAV or if it is pure silence (prevents boosting fan noise).
@@ -91,7 +91,7 @@ def normalize_wav_pcm(wav_bytes: bytes, target_peak: float = 0.72, max_gain: flo
     peak = max(abs(x) for x in centered)
 
     # Ignore near-silent buffers so we don't amplify static/fan floor into Whisper hallucinations
-    if peak < 180.0:
+    if peak < 90.0:
         return wav_bytes
 
     desired_peak = 32767.0 * max(0.2, min(0.95, target_peak))
@@ -217,6 +217,7 @@ class WhisperCppSTT:
         self.model_path: Path | None = self._resolve_model_path(raw_model) if raw_model else None
         raw_prev = str(config.get("previous_model_path", "data/models/whisper/ggml-tiny.en.bin")).strip()
         self.previous_model_path: Path | None = self._resolve_model_path(raw_prev) if raw_prev else None
+        self._fallback_to_installed_model_if_missing()
 
         self._lock = threading.Lock()
         self._server_proc: subprocess.Popen[bytes] | None = None
@@ -224,6 +225,28 @@ class WhisperCppSTT:
         self._http_client: Any = (
             httpx.Client(timeout=45.0) if httpx is not None else None
         )
+
+    def _fallback_to_installed_model_if_missing(self) -> None:
+        """If the configured model file is absent on disk, use an already-installed local GGML model instead of failing."""
+        if self.model_path is not None and self.model_path.exists() and self.model_path.is_file():
+            return
+        candidates: list[Path] = []
+        if self.previous_model_path is not None:
+            candidates.append(self.previous_model_path)
+        for preset in PRESET_WHISPER_MODELS:
+            candidates.append(self._resolve_model_path(preset["path"]))
+        whisper_dir = self.project_root / "data" / "models" / "whisper"
+        if whisper_dir.exists():
+            candidates.extend(sorted(whisper_dir.glob("*.bin")))
+        for cand in candidates:
+            if cand.exists() and cand.is_file():
+                self._logger.info(
+                    "Configured Whisper model %s not found; falling back to installed model %s.",
+                    self.model_path,
+                    cand.name,
+                )
+                self.model_path = cand
+                return
 
     def _resolve_model_path(self, raw_path: str) -> Path:
         candidate = Path(raw_path.strip())
@@ -369,6 +392,8 @@ class WhisperCppSTT:
                 detail="whisper.cpp executable not found. Set executable_path in config/voice.yaml.",
             )
 
+        if self.model_path is None or not self.model_path.exists():
+            self._fallback_to_installed_model_if_missing()
         if self.model_path is None or not self.model_path.exists():
             return VoiceComponentStatus(
                 name="speech_to_text",

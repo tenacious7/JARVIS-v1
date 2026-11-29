@@ -23,6 +23,7 @@ from typing import Any, Iterator
 
 from agents.desktop.spotify_controller import SpotifyController
 from agents.desktop.spotify_web_api import SpotifyWebAPIClient
+from agents.web.chrome_dom_controller import ChromeDOMController
 from ai.llm_client import BaseLLMProvider, LLMClient, LLMProviderError
 from ai.model_manager import ModelManager
 from ai.ollama_provider import OllamaProvider
@@ -32,6 +33,7 @@ from core.config_loader import ConfigLoader, JarvisConfig
 from core.confirmation_manager import ConfirmationManager, PendingAction
 from core.event_manager import EventManager
 from core.intent_router import IntentRouter, IntentType
+from core.jarvis_persona import witty_cancel_reply, witty_confirm_prompt
 from core.model_detector import ModelDetectionResult
 from core.settings_store import UserSettingsStore
 from core.task_manager import TaskManager
@@ -89,6 +91,7 @@ class JarvisOrchestrator:
         llm_provider: BaseLLMProvider | None = None,
         spotify_controller: SpotifyController | None = None,
         spotify_web_api: SpotifyWebAPIClient | None = None,
+        chrome_controller: ChromeDOMController | None = None,
         confirmation_ttl_seconds: float = 300.0,
     ) -> None:
         self.project_root = Path(project_root).resolve()
@@ -171,6 +174,7 @@ class JarvisOrchestrator:
             ),
             spotify_controller=effective_spotify,
             favourite_playlist_provider=self._get_saved_favourite_playlist,
+            chrome_controller=chrome_controller,
             logger=self.logger,
         )
 
@@ -503,7 +507,7 @@ class JarvisOrchestrator:
                 pending_action_id=pending.id,
                 detail=f"User cancelled pending action: {pending.scope_label}",
             )
-            msg = f"Cancelled: `{pending.tool_name}` ({pending.scope_label}) was not executed."
+            msg = witty_cancel_reply(pending.scope_label)
             self.memory.add_message(session.id, "assistant", msg, model_name="security")
             return TurnResult(response_text=msg)
 
@@ -558,17 +562,27 @@ class JarvisOrchestrator:
             detail=f"Executed confirmed action '{pending.scope_label}' (success={result.success}).",
         )
 
-        # Handle clarification returned by Spotify favourite playlist when no favourite is saved yet
+        # Handle clarification returned by Spotify favourite playlist or Chrome profile selection
         if (
-            pending.tool_name == "spotify_control"
+            pending.tool_name in ("spotify_control", "browser_open_chrome")
             and result.success
             and result.output.get("needs_clarification")
         ):
-            self._pending_clarifications[session.id] = {
+            clar_payload: dict[str, Any] = {
                 "kind": str(result.output.get("clarification_kind") or "favourite_playlist"),
                 "originating_request": pending.originating_request,
             }
-            msg = str(result.output.get("detail") or "Which playlist would you like to use?")
+            if pending.tool_name == "browser_open_chrome":
+                clar_payload.update(
+                    {
+                        "profiles": result.output.get("profiles") or [],
+                        "deferred_url": str(result.output.get("deferred_url") or ""),
+                        "deferred_search_query": str(result.output.get("deferred_search_query") or ""),
+                        "deferred_engine": str(result.output.get("deferred_engine") or "fast"),
+                    }
+                )
+            self._pending_clarifications[session.id] = clar_payload
+            msg = str(result.output.get("detail") or "Please provide more detail.")
             self.memory.add_message(session.id, "assistant", msg, model_name="mcp-tool")
             return TurnResult(response_text=msg, used_tool=pending.tool_name, latency_ms=result.duration_ms)
 
@@ -729,6 +743,38 @@ class JarvisOrchestrator:
                 user_text=cleaned,
                 tool_name="spotify_control",
                 tool_args={"action": "play_favourite", "query": cleaned},
+                store_user_message=store_user_message,
+            )
+
+        if kind == "chrome_profile":
+            # If the user pivoted to an unrelated question, clear the stale prompt
+            if cleaned.endswith("?") and len(cleaned.split()) > 4:
+                self._pending_clarifications.pop(session_id, None)
+                return None
+            self._pending_clarifications.pop(session_id, None)
+            # Extract clean profile choice ("use Work profile" -> "Work", "2" -> "2")
+            choice = re.sub(
+                r"^\s*(?:please\s+)?(?:open|use|choose|pick|select|launch)\s+(?:the\s+)?",
+                "",
+                cleaned,
+                flags=re.I,
+            ).strip()
+            choice = re.sub(r"\s+please\s*[.!?]?$", "", choice, flags=re.I).strip().rstrip(".!?")
+            controller = self.mcp.browser_plugin.controller
+            live_profiles = controller.discover_chrome_profiles()
+            matched = controller.match_profile(choice, live_profiles)
+            chosen_profile = matched.profile_dir if matched is not None else (choice or cleaned)
+            next_args: dict[str, Any] = {"profile": chosen_profile}
+            if pending_clar.get("deferred_url"):
+                next_args["url"] = str(pending_clar["deferred_url"])
+            if pending_clar.get("deferred_search_query"):
+                next_args["search_query"] = str(pending_clar["deferred_search_query"])
+                next_args["engine"] = str(pending_clar.get("deferred_engine") or "fast")
+            return self._run_direct_tool_turn(
+                session_id=session_id,
+                user_text=cleaned,
+                tool_name="browser_open_chrome",
+                tool_args=next_args,
                 store_user_message=store_user_message,
             )
 
@@ -1163,10 +1209,13 @@ class JarvisOrchestrator:
         response_pref = str(
             self.user_settings.get("model", {}).get("response_preference", "balanced")
         )
+        task_ctx = self.memory.get_task_context(session_id)
         base_prompt = build_system_prompt(
             active_model_name=active_model.name if active_model else None,
             available_tool_schemas=self.mcp.discover_tools(),
             response_preference=response_pref,
+            user_text=user_text,
+            active_entities=task_ctx.discussed_entities,
         )
         return self.context_builder.build(
             session_id=session_id,
@@ -1332,6 +1381,40 @@ class JarvisOrchestrator:
                 ],
             )
 
+        # If opening Chrome without a profile and multiple profiles exist, ask WHICH profile BEFORE confirmation
+        if (
+            tool_name == "browser_open_chrome"
+            and not str(tool_args.get("profile") or "").strip()
+        ):
+            profiles = self.mcp.browser_plugin.controller.discover_chrome_profiles()
+            if len(profiles) > 1:
+                choices = ", ".join(f"{i}. {p.label()}" for i, p in enumerate(profiles, start=1))
+                self._pending_clarifications[session_id] = {
+                    "kind": "chrome_profile",
+                    "originating_request": user_text,
+                    "profiles": [p.to_dict() for p in profiles],
+                    "deferred_url": str(tool_args.get("url") or ""),
+                    "deferred_search_query": str(tool_args.get("search_query") or ""),
+                    "deferred_engine": str(tool_args.get("engine") or "fast"),
+                }
+                msg = f"Which Chrome profile would you like to open? {choices}"
+                self.memory.add_message(session_id, "assistant", msg, model_name="orchestrator")
+                return TurnResult(
+                    response_text=msg,
+                    used_tool=tool_name,
+                    tool_events=[
+                        {
+                            "id": cid,
+                            "tool": tool_name,
+                            "label": label,
+                            "arguments": tool_args,
+                            "success": True,
+                            "duration_ms": 0.0,
+                            "summary": "Waiting for Chrome profile choice",
+                        }
+                    ],
+                )
+
         tool_result = self.mcp.execute_tool(tool_name, tool_args, user_confirmed=False)
         if tool_result.requires_confirmation:
             pending = self.create_pending_confirmation(
@@ -1363,10 +1446,20 @@ class JarvisOrchestrator:
         self._record_tool_in_task_context(session_id, tool_name, tool_args, tool_result)
 
         if tool_result.success and tool_result.output.get("needs_clarification"):
-            self._pending_clarifications[session_id] = {
+            clar_entry: dict[str, Any] = {
                 "kind": str(tool_result.output.get("clarification_kind") or "favourite_playlist"),
                 "originating_request": user_text,
             }
+            if tool_name == "browser_open_chrome":
+                clar_entry.update(
+                    {
+                        "profiles": tool_result.output.get("profiles") or [],
+                        "deferred_url": str(tool_result.output.get("deferred_url") or ""),
+                        "deferred_search_query": str(tool_result.output.get("deferred_search_query") or ""),
+                        "deferred_engine": str(tool_result.output.get("deferred_engine") or "fast"),
+                    }
+                )
+            self._pending_clarifications[session_id] = clar_entry
             msg = str(tool_result.output.get("detail") or "Please provide more detail.")
             self.memory.add_message(session_id, "assistant", msg, model_name="mcp-tool")
             return TurnResult(
@@ -1451,6 +1544,28 @@ class JarvisOrchestrator:
             query = str(tool_args.get("query") or "").strip()
             if act in ("play_playlist", "play_favourite") and query:
                 entities["last_playlist"] = query
+        elif tool_name.startswith("browser_") and result.success and isinstance(result.output, dict):
+            entities["last_application"] = "chrome"
+            if tool_name == "browser_open_chrome":
+                entities["browser_active"] = bool(result.output.get("cdp_connected", result.output.get("ok")))
+            elif result.output.get("ok"):
+                entities["browser_active"] = True
+            prof_info = result.output.get("profile")
+            if isinstance(prof_info, dict) and prof_info.get("profile_dir"):
+                entities["active_chrome_profile"] = prof_info.get("display_name") or prof_info.get("profile_dir")
+            if result.output.get("url"):
+                entities["active_browser_url"] = str(result.output["url"])
+        elif tool_name in ("ai_chat_control", "web_app_control") and result.success and isinstance(result.output, dict):
+            app_val = str(result.output.get("app") or tool_args.get("app") or "").strip().lower()
+            if app_val:
+                entities["active_web_app"] = app_val
+                entities["last_application"] = app_val
+            if result.output.get("ok"):
+                entities["browser_active"] = True
+            if result.output.get("url"):
+                entities["active_browser_url"] = str(result.output["url"])
+        elif tool_name == "desktop_window_control" and tool_args.get("app_name"):
+            entities["last_application"] = str(tool_args["app_name"]).strip().lower()
 
         self.memory.update_task_context(
             session_id=session_id,
@@ -1542,6 +1657,43 @@ class JarvisOrchestrator:
             return f"Notes ({tool_args.get('action') or 'list'})"
         if tool_name == "clipboard_tool":
             return "Reading clipboard" if str(tool_args.get("action") or "read").lower() == "read" else "Copying to clipboard"
+        if tool_name == "list_chrome_profiles":
+            return "Listing Chrome profiles"
+        if tool_name == "browser_open_chrome":
+            prof = str(tool_args.get("profile") or "").strip()
+            return f"Opening Chrome ({prof})" if prof else "Opening Chrome"
+        if tool_name == "browser_list_tabs":
+            return "Listing open Chrome tabs"
+        if tool_name == "browser_new_tab":
+            return "Opening new Chrome tab"
+        if tool_name == "browser_switch_tab":
+            return f"Switching Chrome tab to {tool_args.get('target', '')}".strip()
+        if tool_name == "browser_close_tab":
+            return "Closing Chrome tab"
+        if tool_name == "browser_search":
+            q = str(tool_args.get("query") or "").strip()
+            return f"Searching Chrome for '{q[:40]}'" if q else "Searching in Chrome"
+        if tool_name == "browser_read_page":
+            return "Reading active Chrome tab DOM"
+        if tool_name == "browser_click":
+            return f"Clicking '{str(tool_args.get('target') or '')[:32]}' in Chrome"
+        if tool_name == "browser_type":
+            return "Typing into Chrome input"
+        if tool_name == "browser_scroll":
+            return f"Scrolling {tool_args.get('direction', 'down')} in Chrome"
+        if tool_name == "ai_chat_control":
+            app_lbl = str(tool_args.get("app") or "AI").title()
+            act = str(tool_args.get("action") or "open").replace("_", " ")
+            return f"{app_lbl}: {act}"
+        if tool_name == "web_app_control":
+            app_lbl = str(tool_args.get("app") or "Web app").title()
+            act = str(tool_args.get("action") or "open").replace("_", " ")
+            return f"{app_lbl}: {act}"
+        if tool_name == "desktop_window_control":
+            act = str(tool_args.get("action") or "focus").lower()
+            if act == "list":
+                return "Listing open desktop windows"
+            return f"Switching to {tool_args.get('app_name') or 'window'}"
         return f"Using {tool_name.replace('_', ' ')}"
 
     @staticmethod
@@ -1601,8 +1753,7 @@ class JarvisOrchestrator:
 
     @staticmethod
     def _build_confirmation_prompt_text(pending: PendingAction) -> str:
-        warn_part = f" {pending.warning}" if pending.warning else ""
-        return f"Should I proceed? {pending.summary}{warn_part} Reply yes or cancel."
+        return witty_confirm_prompt(pending.summary, pending.warning, pending.risk_level)
 
     @staticmethod
     def _describe_guarded_action(tool_name: str, arguments: dict[str, Any]) -> str:
@@ -1635,6 +1786,56 @@ class JarvisOrchestrator:
             return "Open the World Monitor dashboard in your default browser."
         if tool_name == "clipboard_tool":
             return "Copy the requested text to your system clipboard."
+        if tool_name == "browser_open_chrome":
+            prof = str(arguments.get("profile") or "").strip()
+            return f"Open Chrome with profile '{prof}'" if prof else "Open Chrome with DOM control"
+        if tool_name == "browser_new_tab":
+            url = str(arguments.get("url") or "").strip()
+            return f"Open a new tab to {url}" if url else "Open a new Chrome tab"
+        if tool_name == "browser_switch_tab":
+            return f"Switch to tab '{arguments.get('target')}'"
+        if tool_name == "browser_close_tab":
+            return f"Close tab '{arguments.get('target') or 'current'}'"
+        if tool_name == "browser_search":
+            where = "a new tab" if arguments.get("new_tab") else "Chrome"
+            return f"Search for '{arguments.get('query')}' in {where}"
+        if tool_name == "browser_click":
+            return f"Click '{arguments.get('target')}' in Chrome"
+        if tool_name == "browser_type":
+            tgt = str(arguments.get("target") or "the active input").strip()
+            return f"Type into '{tgt}' in Chrome"
+        if tool_name == "browser_scroll":
+            return f"Scroll {arguments.get('direction', 'down')} in Chrome"
+        if tool_name == "ai_chat_control":
+            app_lbl = str(arguments.get("app") or "AI").title()
+            act = str(arguments.get("action") or "open").lower()
+            if act == "new_chat":
+                return f"Start a new {app_lbl} chat"
+            if act == "open_chat":
+                return f"Open '{arguments.get('chat_name')}' in {app_lbl}"
+            if act == "send_prompt":
+                return f"Send your prompt to {app_lbl}"
+            return f"Open {app_lbl} in Chrome"
+        if tool_name == "web_app_control":
+            app_lbl = str(arguments.get("app") or "web app").title()
+            act = str(arguments.get("action") or "open").lower()
+            if act == "send_message":
+                return f"Send message to '{arguments.get('target')}' on {app_lbl}"
+            if act == "search":
+                return f"Search {app_lbl} for '{arguments.get('query')}'"
+            if act in ("play", "pause"):
+                return f"{act.title()} {app_lbl}"
+            if act == "open_video":
+                return f"Open video '{arguments.get('target')}' on {app_lbl}"
+            if act == "open_chat":
+                return f"Open '{arguments.get('target')}' on {app_lbl}"
+            return f"Open {app_lbl} in Chrome"
+        if tool_name == "desktop_window_control":
+            act = str(arguments.get("action") or "focus").lower()
+            app_lbl = str(arguments.get("app_name") or "app")
+            if act == "shortcut":
+                return f"Run '{arguments.get('shortcut')}' in {app_lbl}"
+            return f"Switch to {app_lbl}"
         return f"Execute guarded tool '{tool_name}' with arguments {arguments}."
 
     def _handle_voice_transcript(self, transcript: str) -> str:
@@ -1921,6 +2122,118 @@ class JarvisOrchestrator:
                 return f"Moved `{output.get('old_path')}` to `{output.get('new_path')}`."
             if output.get("deleted"):
                 return f"Deleted `{output.get('path')}`."
+        if tool_name == "list_chrome_profiles":
+            profiles = output.get("profiles") or []
+            if not profiles:
+                return "No local Chrome profiles were found."
+            lines = [f"**Chrome Profiles ({len(profiles)})**:"]
+            for idx, p in enumerate(profiles, start=1):
+                name = p.get("display_name") or p.get("profile_dir") or f"Profile {idx}"
+                email = f" ({p['email']})" if p.get("email") else ""
+                last_tag = " [Last Used]" if p.get("is_last_used") else ""
+                lines.append(f"{idx}. **{name}**{email}{last_tag}")
+            return "\n".join(lines)
+        if tool_name == "browser_list_tabs":
+            if not output.get("ok"):
+                return str(output.get("detail") or "Chrome DOM control is not connected.")
+            tabs = output.get("tabs") or []
+            if not tabs:
+                return "No open Chrome tabs were found."
+            lines = [f"**Open Chrome Tabs ({len(tabs)})**:"]
+            for idx, t in enumerate(tabs, start=1):
+                active_tag = " **[Active]**" if t.get("active") else ""
+                lines.append(f"{idx}. **{t.get('title') or 'Tab'}**{active_tag} — {t.get('url') or ''}")
+            return "\n".join(lines)
+        if tool_name == "browser_search":
+            if not output.get("ok"):
+                return str(output.get("detail") or "Browser search failed.")
+            links = output.get("top_links") or []
+            prefix = f"Opened Chrome ({output['opened_profile']}) and " if output.get("opened_profile") else ""
+            header = f"{prefix}{output.get('detail') or 'Search complete.'}"
+            if not links:
+                return header
+            lines = [header]
+            for idx, item in enumerate(links[:6], start=1):
+                lines.append(f"{idx}. [{item.get('text') or 'Link'}]({item.get('href') or ''}) `#{item.get('index')}`")
+            lines.append("Tell me which link to click or ask about this page.")
+            return "\n".join(lines)
+        if tool_name == "browser_read_page":
+            if not output.get("ok"):
+                return str(output.get("detail") or "Could not read the active Chrome tab.")
+            title = output.get("title") or "Current tab"
+            url = output.get("url") or ""
+            check_term = str(output.get("check_term") or "").strip()
+            if check_term and output.get("found_on_page") is not None:
+                if output.get("found_on_page"):
+                    matches = output.get("matching_lines") or []
+                    snippet = "\n".join(f"- {ln[:180]}" for ln in matches[:3])
+                    return f"Yes, **{check_term}** appears on **{title}** ({url})." + (f"\n{snippet}" if snippet else "")
+                return f"No, **{check_term}** was not found on **{title}** ({url})."
+            headings = output.get("headings") or []
+            raw_excerpt = output.get("focused_excerpt") if output.get("question") and output.get("focused_excerpt") else output.get("text")
+            excerpt = str(raw_excerpt or "")[:1200]
+            lines = [f"**{title}** — {url}"]
+            if headings:
+                lines.append("Headings: " + " · ".join(str(h) for h in headings[:5]))
+            if excerpt:
+                lines.append(excerpt)
+            return "\n\n".join(lines)
+        if tool_name == "ai_chat_control":
+            if not output.get("ok"):
+                return str(output.get("detail") or "AI chat action could not be completed.")
+            act = str(output.get("action") or "").lower()
+            if act == "list_chats":
+                chats = output.get("chats") or []
+                if not chats:
+                    return str(output.get("detail") or "No sidebar chats found.")
+                lines = [str(output.get("detail") or f"Found {len(chats)} chat(s):")]
+                for idx, ch in enumerate(chats[:12], start=1):
+                    lines.append(f"{idx}. **{ch.get('title') or 'Chat'}**")
+                return "\n".join(lines)
+            if act == "read_reply":
+                reply_txt = str(output.get("reply") or "").strip()
+                if reply_txt:
+                    return f"**{str(output.get('app') or 'AI').title()} replied:**\n{reply_txt[:1500]}"
+            detail = str(output.get("detail") or "").strip()
+            if detail:
+                return detail
+        if tool_name == "web_app_control":
+            if not output.get("ok"):
+                return str(output.get("detail") or "Web app action could not be completed.")
+            items = output.get("videos") or output.get("items") or output.get("messages") or []
+            detail = str(output.get("detail") or "").strip()
+            if items and isinstance(items, list):
+                lines = [detail] if detail else []
+                for idx, it in enumerate(items[:8], start=1):
+                    if isinstance(it, dict):
+                        lines.append(f"{idx}. **{it.get('title') or it.get('text') or 'Item'}**")
+                    else:
+                        lines.append(f"{idx}. {str(it)[:180]}")
+                return "\n".join(lines)
+            if detail:
+                return detail
+        if tool_name == "desktop_window_control":
+            windows = output.get("windows")
+            if isinstance(windows, list) and output.get("action") == "list":
+                if not windows:
+                    return str(output.get("detail") or "No open desktop windows detected.")
+                lines = [f"**Open Windows ({len(windows)})**:"]
+                for idx, w in enumerate(windows[:12], start=1):
+                    lines.append(f"{idx}. **{w.get('title') or 'Window'}**")
+                return "\n".join(lines)
+            detail = str(output.get("detail") or "").strip()
+            if detail:
+                return detail
+        if tool_name in ("browser_open_chrome", "browser_new_tab", "browser_switch_tab", "browser_close_tab", "browser_click", "browser_type", "browser_scroll"):
+            if tool_name == "browser_open_chrome" and output.get("top_links"):
+                links = output.get("top_links") or []
+                lines = [f"Opened Chrome ({output.get('opened_profile') or 'selected profile'}) and searched for '{output.get('query')}'."]
+                for idx, item in enumerate(links[:6], start=1):
+                    lines.append(f"{idx}. [{item.get('text') or 'Link'}]({item.get('href') or ''}) `#{item.get('index')}`")
+                return "\n".join(lines)
+            detail = str(output.get("detail") or "").strip()
+            if detail:
+                return detail
         detail = str(output.get("detail") or "").strip()
         if detail:
             return detail

@@ -18,13 +18,17 @@ import ipaddress
 import json
 import re
 import socket
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from html.parser import HTMLParser
 from typing import Any
 
 from agents import BaseAgentPlugin
+from agents.web.chrome_dom_controller import rank_relevant_chunks
 from mcp.tool_registry import ToolDefinition
 from security.permission_manager import PermissionTier
 
@@ -37,9 +41,10 @@ _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
-_MAX_WEBPAGE_BYTES = 512 * 1024  # 512 KB cap for low-RAM safety
+_MAX_WEBPAGE_BYTES = 160 * 1024  # 160 KB cap for fast streaming RAG extraction
 _MAX_EXTRACTED_CHARS = 6000
 _MAX_REDIRECTS = 4
+_CACHE_TTL_SECONDS = 120.0
 _WS_RE = re.compile(r"\s+")
 
 
@@ -254,7 +259,7 @@ class WebSearchAgentPlugin(BaseAgentPlugin):
 
     domain = "web"
 
-    def __init__(self, enabled: bool = True, timeout_seconds: float = 8.0) -> None:
+    def __init__(self, enabled: bool = True, timeout_seconds: float = 3.5) -> None:
         self.enabled = enabled
         self.timeout_seconds = timeout_seconds
         self._http_client: Any = (
@@ -266,6 +271,10 @@ class WebSearchAgentPlugin(BaseAgentPlugin):
             if httpx is not None
             else None
         )
+        self._race_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="jarvis-rag")
+        self._cache_lock = threading.Lock()
+        self._search_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._page_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
     def close(self) -> None:
         if self._http_client is not None:
@@ -274,6 +283,13 @@ class WebSearchAgentPlugin(BaseAgentPlugin):
             except Exception:
                 pass
             self._http_client = None
+        try:
+            self._race_pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+        with self._cache_lock:
+            self._search_cache.clear()
+            self._page_cache.clear()
 
     def get_tools(self) -> list[ToolDefinition]:
         return [
@@ -302,6 +318,7 @@ class WebSearchAgentPlugin(BaseAgentPlugin):
                 parameters={
                     "url": {"type": "string", "required": True, "description": "Public http:// or https:// webpage URL."},
                     "max_chars": {"type": "integer", "required": False, "description": "Maximum extracted text characters (500-6000)."},
+                    "question": {"type": "string", "required": False, "description": "Optional question to extract only the most relevant page paragraphs."},
                 },
                 permission_tier=PermissionTier.READ_ONLY,
                 source="web",
@@ -508,32 +525,79 @@ class WebSearchAgentPlugin(BaseAgentPlugin):
                 "detail": "Online search is currently disabled in Jarvis settings.",
             }
 
+        cache_key = f"{query.lower()}::{max_results}"
+        now = time.monotonic()
+        with self._cache_lock:
+            cached_entry = self._search_cache.get(cache_key)
+            if cached_entry and (now - cached_entry[0]) <= _CACHE_TTL_SECONDS:
+                hit = dict(cached_entry[1])
+                hit["cached"] = True
+                return hit
+
         provider_errors: list[str] = []
-        providers = (
+        primary_providers = (
             ("duckduckgo_html", self._search_duckduckgo_html),
             ("duckduckgo_lite", self._search_duckduckgo_lite),
             ("wikipedia", self._search_wikipedia),
-            ("duckduckgo_instant", self._search_duckduckgo_instant),
         )
 
-        for provider_name, fn in providers:
-            results, err = fn(query, max_results)
-            if results:
-                return {
-                    "source_type": "online_search",
-                    "available": True,
-                    "found": True,
-                    "provider": provider_name,
-                    "query": query,
-                    "result_count": len(results),
-                    "results": results,
-                    "summary": results[0].get("snippet", ""),
-                    "url": results[0].get("url", ""),
-                }
-            if err:
-                provider_errors.append(err)
+        # Race top 3 search providers concurrently and return as soon as the fastest valid result arrives
+        futures = {
+            self._race_pool.submit(fn, query, max_results): name
+            for name, fn in primary_providers
+        }
+        pending = set(futures.keys())
+        while pending:
+            done, pending = wait(pending, timeout=self.timeout_seconds + 0.5, return_when=FIRST_COMPLETED)
+            if not done:
+                provider_errors.append("Search providers timed out")
+                break
+            for fut in done:
+                pname = futures[fut]
+                try:
+                    results, err = fut.result()
+                except Exception as exc:
+                    provider_errors.append(f"{pname}: {exc}")
+                    continue
+                if results:
+                    payload = {
+                        "source_type": "online_search",
+                        "available": True,
+                        "found": True,
+                        "provider": pname,
+                        "query": query,
+                        "result_count": len(results),
+                        "results": results,
+                        "summary": results[0].get("snippet", ""),
+                        "url": results[0].get("url", ""),
+                    }
+                    with self._cache_lock:
+                        self._search_cache[cache_key] = (time.monotonic(), dict(payload))
+                    return payload
+                if err:
+                    provider_errors.append(err)
 
-        all_failed = len(provider_errors) == len(providers)
+        # Last-resort fast fallback: DuckDuckGo Instant Answer API
+        inst_results, inst_err = self._search_duckduckgo_instant(query, max_results)
+        if inst_results:
+            payload = {
+                "source_type": "online_search",
+                "available": True,
+                "found": True,
+                "provider": "duckduckgo_instant",
+                "query": query,
+                "result_count": len(inst_results),
+                "results": inst_results,
+                "summary": inst_results[0].get("snippet", ""),
+                "url": inst_results[0].get("url", ""),
+            }
+            with self._cache_lock:
+                self._search_cache[cache_key] = (time.monotonic(), dict(payload))
+            return payload
+        if inst_err:
+            provider_errors.append(inst_err)
+
+        all_failed = len(provider_errors) >= len(primary_providers) + 1
         return {
             "source_type": "online_search",
             "available": not all_failed,
@@ -552,7 +616,8 @@ class WebSearchAgentPlugin(BaseAgentPlugin):
 
     def tool_fetch_webpage(self, args: dict[str, Any]) -> dict[str, Any]:
         raw_url = str(args["url"]).strip()
-        max_chars = max(500, min(_MAX_EXTRACTED_CHARS, int(args.get("max_chars", 3500))))
+        max_chars = max(500, min(_MAX_EXTRACTED_CHARS, int(args.get("max_chars", 2200))))
+        question = str(args.get("question") or "").strip()
 
         if not self.enabled:
             return {
@@ -566,6 +631,15 @@ class WebSearchAgentPlugin(BaseAgentPlugin):
         ok, current_url, err = validate_public_http_url(raw_url, resolve_dns=True)
         if not ok:
             raise ValueError(err)
+
+        page_cache_key = f"{current_url}::{max_chars}::{question.lower()}"
+        now = time.monotonic()
+        with self._cache_lock:
+            cached_page = self._page_cache.get(page_cache_key)
+            if cached_page and (now - cached_page[0]) <= _CACHE_TTL_SECONDS:
+                hit = dict(cached_page[1])
+                hit["cached"] = True
+                return hit
 
         status = 0
         headers: dict[str, str] = {}
@@ -633,8 +707,8 @@ class WebSearchAgentPlugin(BaseAgentPlugin):
             }
 
         truncated = len(text) > max_chars
-        excerpt = text[:max_chars].strip()
-        return {
+        excerpt = rank_relevant_chunks(text, question, max_chars=max_chars) if question else text[:max_chars].strip()
+        payload = {
             "source_type": "online_webpage",
             "available": True,
             "fetched": True,
@@ -647,3 +721,6 @@ class WebSearchAgentPlugin(BaseAgentPlugin):
             "word_count": len(excerpt.split()),
             "truncated": truncated,
         }
+        with self._cache_lock:
+            self._page_cache[page_cache_key] = (time.monotonic(), dict(payload))
+        return payload

@@ -149,13 +149,209 @@ _USE_SAME_APP_RE = re.compile(
 )
 
 _NON_MUSIC_PLAY_GUARD = re.compile(
-    r"\b(?:game|chess|video|movie|role|pretend|with\s+me|a\s+joke)\b",
+    r"\b(?:game|chess|video|movie|youtube|role|pretend|with\s+me|a\s+joke)\b",
+    re.I,
+)
+
+# Deterministic ChatGPT & Gemini control (Chrome DOM + Desktop fallback)
+_AI_DESKTOP_NEW_CHAT_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:open|start)\s+(?:a\s+)?new\s+chat\s+(?:in|on)\s+(chatgpt|gemini)\s+desktop(?:\s+app)?\s*[.!?]?\s*$",
+    re.I,
+)
+_AI_DESKTOP_OPEN_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:open|launch|start|switch\s+to|focus)\s+(?:the\s+)?(chatgpt|gemini)\s+desktop(?:\s+app)?\s*[.!?]?\s*$",
+    re.I,
+)
+_AI_NEW_CHAT_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:open|start|create)\s+(?:a\s+)?new\s+(?:(chatgpt|gemini)\s+chat|chat\s+(?:in|on)\s+(chatgpt|gemini))\s*[.!?]?\s*$|^\s*(?:please\s+)?new\s+(?:(chatgpt|gemini)\s+chat|chat\s+(?:in|on)\s+(chatgpt|gemini))\s*[.!?]?\s*$",
+    re.I,
+)
+_AI_NEW_CHAT_ACTIVE_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:open|start|create)?\s*(?:a\s+)?new\s+chat\s*[.!?]?\s*$",
+    re.I,
+)
+_AI_LIST_CHATS_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:(?:list|show|get)\s+(?:my\s+|recent\s+|previous\s+)?(chatgpt|gemini)\s+chats?|what\s+chats?\s+(?:do\s+i\s+have\s+)?(?:in|on)\s+(chatgpt|gemini)|(?:list|show)\s+(?:my\s+|previous\s+)?chats?\s+(?:in|on)\s+(chatgpt|gemini))\s*[.!?]?\s*$",
+    re.I,
+)
+_AI_OPEN_NAMED_CHAT_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:open|switch\s+to|go\s+to|resume|find)\s+(?:my\s+|the\s+|previous\s+)?(?:chat\s+(?:named\s+|called\s+)?[\"']?(.+?)[\"']?|[\"']?(.+?)[\"']?\s+chat)\s+(?:in|on)\s+(chatgpt|gemini)\s*[.!?]?\s*$|^\s*(?:please\s+)?(?:in|on)\s+(chatgpt|gemini)[,\s]+(?:open|switch\s+to|go\s+to)\s+(?:my\s+|the\s+)?(?:chat\s+)?[\"']?(.+?)[\"']?(?:\s+chat)?\s*[.!?]?\s*$",
+    re.I,
+)
+_AI_OPEN_NAMED_CHAT_ACTIVE_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:open|switch\s+to|go\s+to)\s+(?:my\s+|the\s+|previous\s+)?(?:chat\s+(?:named\s+|called\s+)?[\"']?(.+?)[\"']?|[\"']?(.+?)[\"']?\s+chat)\s*[.!?]?\s*$",
+    re.I,
+)
+_AI_SEND_PROMPT_RE = re.compile(
+    r"^\s*(?:please\s+)?ask\s+(chatgpt|gemini)\s+(?:to\s+)?(.+?)\s*$|^\s*(?:please\s+)?(?:send|type)\s+[\"']?(.+?)[\"']?\s+(?:to|in)\s+(chatgpt|gemini)\s*$",
+    re.I,
+)
+_AI_READ_REPLY_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:read\s+(?:the\s+)?(?:latest\s+|last\s+)?(chatgpt|gemini)\s+(?:reply|response|answer)|what\s+did\s+(chatgpt|gemini)\s+(?:say|reply|answer))\s*[.!?]?\s*$",
+    re.I,
+)
+_AI_READ_REPLY_ACTIVE_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:read\s+(?:the\s+)?(?:latest\s+|last\s+)?(?:reply|response|answer)|what\s+did\s+it\s+say)\s*[.!?]?\s*$",
+    re.I,
+)
+_AI_OPEN_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:open|launch|start|go\s+to)\s+(?:the\s+)?(chatgpt|gemini)(?:\s+(?:web|in\s+chrome))?\s*[.!?]?\s*$",
+    re.I,
+)
+
+# Deterministic YouTube, Gmail, Google Drive, WhatsApp Web & Discord routes
+_YT_SEARCH_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:search|find|look\s+up)\s+(?:on\s+)?youtube\s+for\s+(.+?)\s*[.!?]?\s*$|^\s*(?:please\s+)?(?:search|find)\s+(.+?)\s+on\s+youtube\s*[.!?]?\s*$",
+    re.I,
+)
+_YT_MEDIA_RE = re.compile(
+    r"^\s*(?:please\s+)?(pause|play|resume)\s+(?:the\s+)?youtube(?:\s+video)?\s*[.!?]?\s*$",
+    re.I,
+)
+_YT_OPEN_VIDEO_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:play|open|watch)\s+(?:the\s+)?(first|second|third|\d+(?:st|nd|rd|th)?)\s+(?:youtube\s+)?video(?:\s+on\s+youtube)?\s*[.!?]?\s*$|^\s*(?:please\s+)?(?:play|open|watch)\s+(?:video\s+)?(.+?)\s+on\s+youtube\s*[.!?]?\s*$",
+    re.I,
+)
+_YT_OPEN_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:open|launch|go\s+to)\s+(?:the\s+)?youtube(?:\s+(?:web|in\s+chrome))?\s*[.!?]?\s*$",
+    re.I,
+)
+_GMAIL_SEARCH_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:search|find)\s+(?:in\s+)?gmail\s+for\s+(.+?)\s*[.!?]?\s*$|^\s*(?:please\s+)?(?:search|find)\s+(.+?)\s+in\s+gmail\s*[.!?]?\s*$",
+    re.I,
+)
+_GMAIL_READ_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:check|read|show|list)\s+(?:my\s+)?(?:gmail|emails?|inbox)\s*[.!?]?\s*$",
+    re.I,
+)
+_GMAIL_OPEN_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:open|launch|go\s+to)\s+(?:my\s+)?gmail(?:\s+in\s+chrome)?\s*[.!?]?\s*$",
+    re.I,
+)
+_DRIVE_SEARCH_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:search|find)\s+(?:in\s+)?google\s+drive\s+for\s+(.+?)\s*[.!?]?\s*$|^\s*(?:please\s+)?(?:search|find)\s+(.+?)\s+in\s+google\s+drive\s*[.!?]?\s*$",
+    re.I,
+)
+_DRIVE_READ_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:read|list|show|check)\s+(?:my\s+)?google\s+drive(?:\s+files?)?\s*[.!?]?\s*$",
+    re.I,
+)
+_DRIVE_OPEN_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:open|launch|go\s+to)\s+(?:my\s+)?google\s+drive(?:\s+in\s+chrome)?\s*[.!?]?\s*$",
+    re.I,
+)
+_MSG_APP_SEND_RE = re.compile(
+    r"^\s*(?:please\s+)?send\s+[\"']?(.+?)[\"']?\s+to\s+(.+?)\s+on\s+(whatsapp|discord)(?:\s+web)?\s*[.!?]?\s*$",
+    re.I,
+)
+_MSG_APP_OPEN_CHAT_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:open|switch\s+to|go\s+to)\s+(?:(whatsapp|discord)\s+(?:chat|channel|dm)\s+(?:with\s+)?(.+?)|(?:chat\s+with\s+)?(.+?)\s+(?:chat|channel)?\s*on\s+(whatsapp|discord)(?:\s+web)?)\s*[.!?]?\s*$",
+    re.I,
+)
+_MSG_APP_READ_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:read|check|show)\s+(?:my\s+|latest\s+|recent\s+)?(whatsapp|discord)(?:\s+web)?\s+(?:messages?|chats?)\s*[.!?]?\s*$|^\s*(?:please\s+)?read\s+(whatsapp|discord)(?:\s+web)?\s*[.!?]?\s*$",
+    re.I,
+)
+_MSG_APP_DESKTOP_OPEN_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:open|launch|start|switch\s+to|focus)\s+(?:the\s+)?(whatsapp|discord)\s+(?:desktop|app)\s*[.!?]?\s*$",
+    re.I,
+)
+_MSG_APP_OPEN_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:open|launch|go\s+to)\s+(?:the\s+)?(whatsapp|discord)(?:\s+web)?\s*[.!?]?\s*$",
+    re.I,
+)
+
+# Deterministic Windows Desktop Window Control
+_DESKTOP_LIST_WINDOWS_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:(?:list|show|get)\s+(?:all\s+|my\s+)?open\s+windows?|what\s+(?:apps?|windows?)\s+are\s+open)\s*[.!?]?\s*$",
+    re.I,
+)
+_DESKTOP_FOCUS_WINDOW_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:switch\s+to|focus(?:\s+on)?|bring\s+up)\s+(?:the\s+)?([a-z0-9][a-z0-9\s._-]{1,36}?)(?:\s+(?:window|app|desktop))?\s*[.!?]?\s*$",
+    re.I,
+)
+
+# Deterministic Chrome profile selection & screenshot-free DOM browser control
+_LIST_CHROME_PROFILES_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:(?:list|show|check|get)\s+(?:my\s+|available\s+)?chrome\s+profiles?|what\s+chrome\s+profiles?(?:\s+do\s+i\s+have)?|chrome\s+profiles?)\s*[.!?]?\s*$",
+    re.I,
+)
+_OPEN_CHROME_COMPOUND_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?(?:google\s+chrome|chrome|web\s+browser|browser)(?:\s+(?:with|using|in)\s+(?:the\s+)?(?:profile\s+)?(.+?)(?:\s+profile)?)?\s+and\s+(.+?)\s*[.!?]?\s*$",
+    re.I,
+)
+_OPEN_CHROME_PROFILE_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?(?:google\s+chrome|chrome|web\s+browser|browser)\s+(?:with|using|in)\s+(?:the\s+)?(?:profile\s+)?(.+?)(?:\s+profile)?\s*[.!?]?\s*$|^\s*(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?(?:google\s+chrome|chrome|web\s+browser|browser)\s+profile\s+(.+?)\s*[.!?]?\s*$",
+    re.I,
+)
+_OPEN_CHROME_PLAIN_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?(?:google\s+chrome|chrome|web\s+browser|browser)(?:\s+app)?\s*[.!?]?\s*$",
+    re.I,
+)
+_NEW_TAB_AND_SEARCH_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:open\s+)?(?:a\s+)?new\s+tab\s+(?:and\s+)?(?:(search|google|look\s+up)\s+(?:for\s+)?)?(.+?)\s*[.!?]?\s*$",
+    re.I,
+)
+_SEARCH_IN_NEW_TAB_RE = re.compile(
+    r"^\s*(?:please\s+)?(search|google|look\s+up)\s+(?:for\s+)?(.+?)\s+in\s+(?:a\s+)?new\s+tab\s*[.!?]?\s*$",
+    re.I,
+)
+_NEW_TAB_PLAIN_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:open\s+)?(?:a\s+)?new\s+tab(?:\s+(?:to|and\s+(?:go\s+to|open|visit))\s+(https?://\S+|(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/\S*)?))?\s*[.!?]?\s*$",
+    re.I,
+)
+_LIST_TABS_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:(?:list|show|get)\s+(?:all\s+|my\s+|open\s+)?(?:chrome\s+|browser\s+)?tabs?|what\s+(?:chrome\s+|browser\s+)?tabs?\s+are\s+open)\s*[.!?]?\s*$",
+    re.I,
+)
+_SWITCH_TAB_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:switch|go|change|focus)\s+(?:to\s+)?(?:chrome\s+|browser\s+)?tab\s+(.+?)\s*[.!?]?\s*$|^\s*(?:please\s+)?switch\s+tab\s+to\s+(.+?)\s*[.!?]?\s*$",
+    re.I,
+)
+_CLOSE_TAB_RE = re.compile(
+    r"^\s*(?:please\s+)?close\s+(?:(this|current|active)\s+tab|tab(?:\s+(.+?))?)\s*[.!?]?\s*$",
+    re.I,
+)
+_BROWSER_SEARCH_EXPLICIT_RE = re.compile(
+    r"^\s*(?:please\s+)?(search|google|look\s+up)\s+(?:for\s+)?(.+?)\s+in\s+(?:the\s+)?(?:google\s+chrome|chrome|browser|this\s+tab|current\s+tab)\s*[.!?]?\s*$",
+    re.I,
+)
+_BROWSER_SEARCH_ACTIVE_RE = re.compile(
+    r"^\s*(?:please\s+)?search(?:\s+for)?\s+(.+?)\s*[.!?]?\s*$",
+    re.I,
+)
+_PAGE_CHECK_EXIST_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:does|is|check\s+(?:if|whether))\s+(.+?)\s+(?:exist(?:s|ing)?|present|mentioned|shown|listed|appear(?:s|ing)?|there)\s+(?:on|in)\s+(?:this|the|current)\s+(?:page|tab|site|website)\s*[.!?]?\s*$|^\s*(?:please\s+)?(?:is|are)\s+(.+?)\s+(?:on|in)\s+(?:this|the|current)\s+(?:page|tab|site|website)\s*[.!?]?\s*$",
+    re.I,
+)
+_READ_CURRENT_PAGE_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:(?:read|summarize|inspect|describe|explain)\s+(?:this|the|current)\s+(?:page|tab|webpage|article|site)|what(?:'s|\s+is)\s+on\s+(?:this|the|current)\s+(?:page|tab)|what\s+does\s+(?:this|the|current)\s+(?:page|tab|it)\s+say(?:\s+about\s+(.+?))?|tell\s+me\s+(?:what(?:'s|\s+is)\s+on|about)\s+(?:this|the|current)\s+(?:page|tab))\s*[.!?]?\s*$",
+    re.I,
+)
+_BROWSER_CLICK_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:click(?:\s+on)?|press|tap|select)\s+(?:the\s+)?(.+?)\s*[.!?]?\s*$",
+    re.I,
+)
+_BROWSER_TYPE_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:type|enter|write|fill(?:\s+in)?)\s+[\"']?(.+?)[\"']?(?:\s+(?:into|in)\s+(?:the\s+)?(.+?))?(?:\s+and\s+(submit|press\s+enter|hit\s+enter|search))?\s*[.!?]?\s*$",
+    re.I,
+)
+_BROWSER_SCROLL_RE = re.compile(
+    r"^\s*(?:please\s+)?scroll\s+(?:to\s+(?:the\s+)?)?(down|up|top|bottom)(?:\s+(?:the\s+)?page)?\s*[.!?]?\s*$",
     re.I,
 )
 
 # Deterministic web search vs. website opening vs. webpage content extraction
 _WEB_SEARCH_RE = re.compile(
     r"^\s*(?:please\s+)?(?:search\s+(?:the\s+web|online|internet)\s+for|web\s+search(?:\s+for)?|google|look\s+up\s+(?:online\s+)?)\s+(.+?)\s*[.!?]?\s*$",
+    re.I,
+)
+_EXISTENCE_WEB_CHECK_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:does|do)\s+(.+?)\s+exist(?:\s+(?:in\s+real\s+life|online|yet|now|today))?\s*\??\s*$|^\s*(?:please\s+)?(?:check|verify|find\s+out|see)\s+(?:if|whether)\s+(.+?)\s+exists?\s*[.!?]?\s*$|^\s*(?:is|are)\s+there\s+(?:a|an|any)\s+(?:real\s+|actual\s+)?(.+?)(?:\s+out\s+there|\s+in\s+real\s+life|\s+that\s+exists)?\s*\?\s*$",
+    re.I,
+)
+_LOCAL_FILE_EXIST_GUARD = re.compile(
+    r"\b(?:file|folder|directory|path|config|script|repo|module|class|function|variable)\b",
     re.I,
 )
 _FETCH_WEBPAGE_RE = re.compile(
@@ -386,6 +582,290 @@ class IntentRouter:
                 tool_args={"action": "previous"},
             )
 
+        # ---- ChatGPT & Gemini Control (Chrome Web DOM + Desktop Fallback) ----
+        active_web_app = str(entities.get("active_web_app") or "").strip().lower()
+
+        m_ai_desk_nc = _AI_DESKTOP_NEW_CHAT_RE.match(text)
+        if m_ai_desk_nc:
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="desktop_window_control",
+                tool_args={"action": "shortcut", "app_name": m_ai_desk_nc.group(1).lower(), "shortcut": "new_chat"},
+            )
+
+        m_ai_desk_open = _AI_DESKTOP_OPEN_RE.match(text)
+        if m_ai_desk_open:
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="desktop_window_control",
+                tool_args={"action": "focus", "app_name": m_ai_desk_open.group(1).lower()},
+            )
+
+        m_ai_nc = _AI_NEW_CHAT_RE.match(text)
+        if m_ai_nc:
+            app_name = (m_ai_nc.group(1) or m_ai_nc.group(2) or m_ai_nc.group(3) or m_ai_nc.group(4) or "").lower()
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="ai_chat_control",
+                tool_args={"app": app_name, "action": "new_chat"},
+            )
+
+        if active_web_app in ("chatgpt", "gemini") and _AI_NEW_CHAT_ACTIVE_RE.match(text):
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="ai_chat_control",
+                tool_args={"app": active_web_app, "action": "new_chat"},
+            )
+
+        m_ai_list = _AI_LIST_CHATS_RE.match(text)
+        if m_ai_list:
+            app_name = (m_ai_list.group(1) or m_ai_list.group(2) or m_ai_list.group(3) or "").lower()
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="ai_chat_control",
+                tool_args={"app": app_name, "action": "list_chats"},
+            )
+
+        m_ai_named = _AI_OPEN_NAMED_CHAT_RE.match(text)
+        if m_ai_named:
+            chat_name = (m_ai_named.group(1) or m_ai_named.group(2) or m_ai_named.group(5) or "").strip()
+            app_name = (m_ai_named.group(3) or m_ai_named.group(4) or "").lower()
+            if chat_name and app_name:
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="ai_chat_control",
+                    tool_args={"app": app_name, "action": "open_chat", "chat_name": chat_name},
+                )
+
+        if active_web_app in ("chatgpt", "gemini"):
+            m_ai_named_act = _AI_OPEN_NAMED_CHAT_ACTIVE_RE.match(text)
+            if m_ai_named_act:
+                chat_name = (m_ai_named_act.group(1) or m_ai_named_act.group(2) or "").strip()
+                if chat_name:
+                    return RoutedIntent(
+                        intent_type=IntentType.TOOL_REQUEST,
+                        raw_text=text,
+                        tool_name="ai_chat_control",
+                        tool_args={"app": active_web_app, "action": "open_chat", "chat_name": chat_name},
+                    )
+
+        m_ai_send = _AI_SEND_PROMPT_RE.match(text)
+        if m_ai_send:
+            app_name = (m_ai_send.group(1) or m_ai_send.group(4) or "").lower()
+            prompt_text = (m_ai_send.group(2) or m_ai_send.group(3) or "").strip()
+            if app_name and prompt_text:
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="ai_chat_control",
+                    tool_args={"app": app_name, "action": "send_prompt", "prompt": prompt_text},
+                )
+
+        m_ai_read = _AI_READ_REPLY_RE.match(text)
+        if m_ai_read:
+            app_name = (m_ai_read.group(1) or m_ai_read.group(2) or "").lower()
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="ai_chat_control",
+                tool_args={"app": app_name, "action": "read_reply"},
+            )
+
+        if active_web_app in ("chatgpt", "gemini") and _AI_READ_REPLY_ACTIVE_RE.match(text):
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="ai_chat_control",
+                tool_args={"app": active_web_app, "action": "read_reply"},
+            )
+
+        m_ai_open = _AI_OPEN_RE.match(text)
+        if m_ai_open:
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="ai_chat_control",
+                tool_args={"app": m_ai_open.group(1).lower(), "action": "open"},
+            )
+
+        # ---- YouTube, Gmail, Google Drive, WhatsApp Web & Discord ----
+        m_yt_search = _YT_SEARCH_RE.match(text)
+        if m_yt_search:
+            q = (m_yt_search.group(1) or m_yt_search.group(2) or "").strip()
+            if q:
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="web_app_control",
+                    tool_args={"app": "youtube", "action": "search", "query": q},
+                )
+
+        m_yt_media = _YT_MEDIA_RE.match(text)
+        if m_yt_media:
+            act = "pause" if m_yt_media.group(1).lower() == "pause" else "play"
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="web_app_control",
+                tool_args={"app": "youtube", "action": act},
+            )
+
+        m_yt_vid = _YT_OPEN_VIDEO_RE.match(text)
+        if m_yt_vid:
+            raw_target = (m_yt_vid.group(1) or m_yt_vid.group(2) or "1").strip()
+            ordinal_map = {"first": "1", "second": "2", "third": "3", "1st": "1", "2nd": "2", "3rd": "3"}
+            norm_target = ordinal_map.get(raw_target.lower(), re.sub(r"(?:st|nd|rd|th)$", "", raw_target, flags=re.I))
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="web_app_control",
+                tool_args={"app": "youtube", "action": "open_video", "target": norm_target},
+            )
+
+        if _YT_OPEN_RE.match(text):
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="web_app_control",
+                tool_args={"app": "youtube", "action": "open"},
+            )
+
+        m_gm_search = _GMAIL_SEARCH_RE.match(text)
+        if m_gm_search:
+            q = (m_gm_search.group(1) or m_gm_search.group(2) or "").strip()
+            if q:
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="web_app_control",
+                    tool_args={"app": "gmail", "action": "search", "query": q},
+                )
+
+        if _GMAIL_READ_RE.match(text):
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="web_app_control",
+                tool_args={"app": "gmail", "action": "read"},
+            )
+
+        if _GMAIL_OPEN_RE.match(text):
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="web_app_control",
+                tool_args={"app": "gmail", "action": "open"},
+            )
+
+        m_dr_search = _DRIVE_SEARCH_RE.match(text)
+        if m_dr_search:
+            q = (m_dr_search.group(1) or m_dr_search.group(2) or "").strip()
+            if q:
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="web_app_control",
+                    tool_args={"app": "drive", "action": "search", "query": q},
+                )
+
+        if _DRIVE_READ_RE.match(text):
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="web_app_control",
+                tool_args={"app": "drive", "action": "read"},
+            )
+
+        if _DRIVE_OPEN_RE.match(text):
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="web_app_control",
+                tool_args={"app": "drive", "action": "open"},
+            )
+
+        m_msg_send = _MSG_APP_SEND_RE.match(text)
+        if m_msg_send:
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="web_app_control",
+                tool_args={
+                    "app": m_msg_send.group(3).lower(),
+                    "action": "send_message",
+                    "target": m_msg_send.group(2).strip(),
+                    "message": m_msg_send.group(1).strip(),
+                },
+            )
+
+        m_msg_chat = _MSG_APP_OPEN_CHAT_RE.match(text)
+        if m_msg_chat:
+            app_name = (m_msg_chat.group(1) or m_msg_chat.group(4) or "").lower()
+            target = (m_msg_chat.group(2) or m_msg_chat.group(3) or "").strip()
+            if app_name and target:
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="web_app_control",
+                    tool_args={"app": app_name, "action": "open_chat", "target": target},
+                )
+
+        m_msg_read = _MSG_APP_READ_RE.match(text)
+        if m_msg_read:
+            app_name = (m_msg_read.group(1) or m_msg_read.group(2) or "").lower()
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="web_app_control",
+                tool_args={"app": app_name, "action": "read"},
+            )
+
+        m_msg_desk = _MSG_APP_DESKTOP_OPEN_RE.match(text)
+        if m_msg_desk:
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="desktop_window_control",
+                tool_args={"action": "focus", "app_name": m_msg_desk.group(1).lower()},
+            )
+
+        m_msg_open = _MSG_APP_OPEN_RE.match(text)
+        if m_msg_open:
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="web_app_control",
+                tool_args={"app": m_msg_open.group(1).lower(), "action": "open"},
+            )
+
+        # ---- Native Windows Desktop Window Listing & Focus Switching ----
+        if _DESKTOP_LIST_WINDOWS_RE.match(text):
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="desktop_window_control",
+                tool_args={"action": "list"},
+            )
+
+        m_win_focus = _DESKTOP_FOCUS_WINDOW_RE.match(text)
+        if m_win_focus:
+            target_app = m_win_focus.group(1).strip()
+            low_target = target_app.lower()
+            if not re.match(r"^(?:chrome\s+|browser\s+)?tab\b", low_target) and not low_target.startswith("spotify "):
+                if low_target in APPROVED_WINDOWS_APPS or low_target in ("file explorer", "vs code", "vscode", "code", "terminal", "chrome"):
+                    return RoutedIntent(
+                        intent_type=IntentType.TOOL_REQUEST,
+                        raw_text=text,
+                        tool_name="desktop_window_control",
+                        tool_args={"action": "focus", "app_name": low_target},
+                    )
+
         # ---- Compound "open music/spotify and <action>" ----
         m_open_and = _OPEN_MUSIC_AND_PREFIX_RE.match(text)
         if m_open_and:
@@ -511,6 +991,203 @@ class IntentRouter:
                     tool_args={"app_name": last_app},
                 )
 
+        # ---- Chrome Profile Selection & Screenshot-Free DOM Browser Control ----
+        if _LIST_CHROME_PROFILES_RE.match(text):
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="list_chrome_profiles",
+                tool_args={},
+            )
+
+        m_chrome_comp = _OPEN_CHROME_COMPOUND_RE.match(text)
+        if m_chrome_comp:
+            prof = (m_chrome_comp.group(1) or "").strip()
+            follow = (m_chrome_comp.group(2) or "").strip()
+            args: dict[str, Any] = {}
+            if prof:
+                args["profile"] = prof
+            m_follow_search = re.match(r"^(search|google|look\s+up)\s+(?:for\s+)?(.+?)$", follow, re.I)
+            m_follow_url = re.match(
+                r"^(?:go\s+to|open|visit|navigate\s+to)\s+(https?://\S+|(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/\S*)?)$",
+                follow,
+                re.I,
+            )
+            if m_follow_search:
+                args["search_query"] = m_follow_search.group(2).strip()
+                args["engine"] = "google" if m_follow_search.group(1).lower() == "google" else "fast"
+            elif m_follow_url:
+                raw_u = m_follow_url.group(1).strip()
+                args["url"] = raw_u if "://" in raw_u else f"https://{raw_u}"
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="browser_open_chrome",
+                tool_args=args,
+            )
+
+        m_chrome_prof = _OPEN_CHROME_PROFILE_RE.match(text)
+        if m_chrome_prof:
+            prof = (m_chrome_prof.group(1) or m_chrome_prof.group(2) or "").strip()
+            if prof:
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="browser_open_chrome",
+                    tool_args={"profile": prof},
+                )
+
+        if _OPEN_CHROME_PLAIN_RE.match(text):
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="browser_open_chrome",
+                tool_args={},
+            )
+
+        m_new_tab_plain = _NEW_TAB_PLAIN_RE.match(text)
+        if m_new_tab_plain:
+            raw_u = (m_new_tab_plain.group(1) or "").strip().rstrip(".,;)")
+            t_args: dict[str, Any] = {}
+            if raw_u:
+                t_args["url"] = raw_u if "://" in raw_u else f"https://{raw_u}"
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="browser_new_tab",
+                tool_args=t_args,
+            )
+
+        m_search_nt = _SEARCH_IN_NEW_TAB_RE.match(text)
+        if m_search_nt:
+            verb = m_search_nt.group(1).lower()
+            q = m_search_nt.group(2).strip()
+            if q:
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="browser_search",
+                    tool_args={"query": q, "new_tab": True, "engine": "google" if verb == "google" else "fast"},
+                )
+
+        m_nt_search = _NEW_TAB_AND_SEARCH_RE.match(text)
+        if m_nt_search and m_nt_search.group(1):
+            verb = m_nt_search.group(1).lower()
+            q = m_nt_search.group(2).strip()
+            if q:
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="browser_search",
+                    tool_args={"query": q, "new_tab": True, "engine": "google" if verb == "google" else "fast"},
+                )
+
+        if _LIST_TABS_RE.match(text):
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="browser_list_tabs",
+                tool_args={},
+            )
+
+        m_sw_tab = _SWITCH_TAB_RE.match(text)
+        if m_sw_tab:
+            target = (m_sw_tab.group(1) or m_sw_tab.group(2) or "").strip()
+            if target:
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="browser_switch_tab",
+                    tool_args={"target": target},
+                )
+
+        m_cl_tab = _CLOSE_TAB_RE.match(text)
+        if m_cl_tab:
+            target = (m_cl_tab.group(1) or m_cl_tab.group(2) or "current").strip()
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="browser_close_tab",
+                tool_args={"target": target},
+            )
+
+        m_bsearch_exp = _BROWSER_SEARCH_EXPLICIT_RE.match(text)
+        if m_bsearch_exp:
+            verb = m_bsearch_exp.group(1).lower()
+            q = m_bsearch_exp.group(2).strip()
+            if q:
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="browser_search",
+                    tool_args={"query": q, "new_tab": False, "engine": "google" if verb == "google" else "fast"},
+                )
+
+        m_page_exist = _PAGE_CHECK_EXIST_RE.match(text)
+        if m_page_exist:
+            term = (m_page_exist.group(1) or m_page_exist.group(2) or "").strip().strip("\"'")
+            if term:
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="browser_read_page",
+                    tool_args={"check_term": term, "question": text},
+                )
+
+        m_read_page = _READ_CURRENT_PAGE_RE.match(text)
+        if m_read_page:
+            topic = (m_read_page.group(1) or "").strip()
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="browser_read_page",
+                tool_args={"question": text, "check_term": topic},
+            )
+
+        if entities.get("browser_active"):
+            m_scroll = _BROWSER_SCROLL_RE.match(text)
+            if m_scroll:
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="browser_scroll",
+                    tool_args={"direction": m_scroll.group(1).lower()},
+                )
+
+            m_click = _BROWSER_CLICK_RE.match(text)
+            if m_click:
+                target = m_click.group(1).strip()
+                if target and len(target.split()) <= 10:
+                    return RoutedIntent(
+                        intent_type=IntentType.TOOL_REQUEST,
+                        raw_text=text,
+                        tool_name="browser_click",
+                        tool_args={"target": target},
+                    )
+
+            m_type = _BROWSER_TYPE_RE.match(text)
+            if m_type:
+                typed_text = (m_type.group(1) or "").strip()
+                field_target = (m_type.group(2) or "").strip()
+                submit_flag = bool(m_type.group(3))
+                if typed_text:
+                    return RoutedIntent(
+                        intent_type=IntentType.TOOL_REQUEST,
+                        raw_text=text,
+                        tool_name="browser_type",
+                        tool_args={"text": typed_text, "target": field_target, "submit": submit_flag},
+                    )
+
+        # Scroll works even if browser_active wasn't recorded yet in a fresh session
+        m_scroll_any = _BROWSER_SCROLL_RE.match(text)
+        if m_scroll_any:
+            return RoutedIntent(
+                intent_type=IntentType.TOOL_REQUEST,
+                raw_text=text,
+                tool_name="browser_scroll",
+                tool_args={"direction": m_scroll_any.group(1).lower()},
+            )
+
         # ---- Web Search, Webpage Extraction, and Website Opening (Clearly Distinguished) ----
         m_search = _WEB_SEARCH_RE.match(text)
         if m_search:
@@ -522,6 +1199,18 @@ class IntentRouter:
                     tool_name="web_search",
                     tool_args={"query": q, "max_results": 5},
                 )
+
+        if entities.get("browser_active"):
+            m_bsearch_act = _BROWSER_SEARCH_ACTIVE_RE.match(text)
+            if m_bsearch_act:
+                q = m_bsearch_act.group(1).strip()
+                if q and not q.lower().startswith(("files", "my files", "notes")):
+                    return RoutedIntent(
+                        intent_type=IntentType.TOOL_REQUEST,
+                        raw_text=text,
+                        tool_name="browser_search",
+                        tool_args={"query": q, "new_tab": False, "engine": "fast"},
+                    )
 
         m_fetch = _FETCH_WEBPAGE_RE.match(text)
         if m_fetch:
@@ -545,6 +1234,18 @@ class IntentRouter:
                     raw_text=text,
                     tool_name="open_website",
                     tool_args={"url": normalized},
+                )
+
+        # Live online verification for "does X exist?" / "check if X exists" / "is there a X?"
+        m_exist = _EXISTENCE_WEB_CHECK_RE.match(text)
+        if m_exist and not _LOCAL_FILE_EXIST_GUARD.search(text):
+            subject = (m_exist.group(1) or m_exist.group(2) or m_exist.group(3) or "").strip()
+            if subject and len(subject.split()) <= 14:
+                return RoutedIntent(
+                    intent_type=IntentType.TOOL_REQUEST,
+                    raw_text=text,
+                    tool_name="web_search",
+                    tool_args={"query": text, "max_results": 5},
                 )
 
         # ---- Reference Repo & Local Utility Tools (OpenJarvis + Friday) ----

@@ -25,3 +25,4 @@ pytest>=8.0.0,<9.0
 # numpy>=1.26.0,<2.0            # BSD-3-Clause | Audio frame buffers
 # mcp>=1.2.0                    # MIT | External MCP server client protocol
 # spotipy>=2.24.0,<3.0          # MIT | Official Spotify Web API OAuth & playback control
+# playwright>=1.45.0,<2.0       # Apache-2.0 | Optional CDP fallback for Chrome DOM automation (CDP stdlib works without it)

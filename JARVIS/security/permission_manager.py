@@ -59,6 +59,16 @@ _DEFAULT_RISK_BY_TOOL: dict[str, RiskLevel] = {
     "spotify_control": RiskLevel.LOW,
     "open_world_monitor": RiskLevel.LOW,
     "clipboard_tool": RiskLevel.LOW,
+    "browser_open_chrome": RiskLevel.LOW,
+    "browser_new_tab": RiskLevel.LOW,
+    "browser_switch_tab": RiskLevel.LOW,
+    "browser_close_tab": RiskLevel.LOW,
+    "browser_search": RiskLevel.LOW,
+    "browser_click": RiskLevel.LOW,
+    "browser_scroll": RiskLevel.LOW,
+    "ai_chat_control": RiskLevel.LOW,
+    "web_app_control": RiskLevel.LOW,
+    "desktop_window_control": RiskLevel.LOW,
     "open_folder": RiskLevel.MEDIUM,
     "open_file": RiskLevel.MEDIUM,
     "create_text_file": RiskLevel.MEDIUM,
@@ -66,6 +76,7 @@ _DEFAULT_RISK_BY_TOOL: dict[str, RiskLevel] = {
     "move_file": RiskLevel.MEDIUM,
     "file_write": RiskLevel.MEDIUM,
     "stop_process": RiskLevel.MEDIUM,
+    "browser_type": RiskLevel.MEDIUM,
     "delete_file": RiskLevel.HIGH,
 }
 
@@ -130,6 +141,23 @@ class PermissionManager:
             return RiskLevel.HIGH
         if tool_name == "delete_file":
             return RiskLevel.HIGH
+        if tool_name == "browser_type" and bool(args.get("allow_sensitive", False)):
+            return RiskLevel.HIGH
+        # Read-only inspection actions on multi-action tools do not modify state
+        if tool_name == "ai_chat_control":
+            act = str(args.get("action") or "open").lower()
+            if act in ("list_chats", "read_reply"):
+                return RiskLevel.READ_ONLY
+            if act == "send_prompt":
+                return RiskLevel.MEDIUM
+        if tool_name == "web_app_control":
+            act = str(args.get("action") or "open").lower()
+            if act == "read":
+                return RiskLevel.READ_ONLY
+            if act == "send_message":
+                return RiskLevel.MEDIUM
+        if tool_name == "desktop_window_control" and str(args.get("action") or "focus").lower() == "list":
+            return RiskLevel.READ_ONLY
         # Read-only Spotify status or clipboard read does not modify state
         if tool_name == "spotify_control" and str(args.get("action") or "").lower() == "status":
             return RiskLevel.READ_ONLY
@@ -184,6 +212,41 @@ class PermissionManager:
             raw_path = str(args.get("path") or args.get("source_path") or "").strip()
             leaf = Path(raw_path).name if raw_path else "file"
             return f"file:{tool_name}:{raw_path.lower()}", f"{tool_name.replace('_', ' ').title()} ({leaf})"
+
+        if tool_name == "browser_open_chrome":
+            return "browser:chrome", "Open Chrome browser with DOM control"
+
+        if tool_name in ("browser_new_tab", "browser_switch_tab", "browser_close_tab"):
+            return "browser:tabs", "Manage Chrome browser tabs"
+
+        if tool_name == "browser_search":
+            return "browser:search", "Search in Chrome browser"
+
+        if tool_name in ("browser_click", "browser_scroll"):
+            return "browser:dom", "Click and scroll inside Chrome tabs"
+
+        if tool_name == "browser_type":
+            if bool(args.get("allow_sensitive", False)):
+                return "browser:type:sensitive", "Type into sensitive browser field"
+            return "browser:type", "Type text into Chrome input fields"
+
+        if tool_name == "ai_chat_control":
+            app = str(args.get("app") or "ai").strip().lower()
+            act = str(args.get("action") or "open").strip().lower()
+            if act == "send_prompt":
+                return f"ai_chat:{app}:send", f"Send prompt to {app.title()}"
+            return f"ai_chat:{app}", f"Control {app.title()} in Chrome"
+
+        if tool_name == "web_app_control":
+            app = str(args.get("app") or "web").strip().lower()
+            act = str(args.get("action") or "open").strip().lower()
+            if act == "send_message":
+                return f"webapp:{app}:send", f"Send message on {app.title()}"
+            return f"webapp:{app}", f"Control {app.title()} in Chrome"
+
+        if tool_name == "desktop_window_control":
+            app = str(args.get("app_name") or "window").strip().lower()
+            return f"desktop:window:{app}", f"Switch to or control {app.title()}"
 
         return f"tool:{tool_name}", f"Run {tool_name}"
 

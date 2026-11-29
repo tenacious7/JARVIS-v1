@@ -28,16 +28,36 @@ APPROVED_WINDOWS_APPS: dict[str, list[str]] = {
     "calc": ["calc.exe"],
     "paint": ["mspaint.exe"],
     "explorer": ["explorer.exe"],
+    "file explorer": ["explorer.exe"],
+    "windows explorer": ["explorer.exe"],
     "task manager": ["taskmgr.exe"],
     "settings": ["ms-settings:"],
     "vscode": ["code", "code.cmd"],
     "vs code": ["code", "code.cmd"],
+    "visual studio code": ["code", "code.cmd"],
     "chrome": ["chrome.exe"],
     "edge": ["msedge.exe"],
     "firefox": ["firefox.exe"],
     "spotify": ["spotify.exe"],
     "discord": ["discord.exe"],
+    "whatsapp": ["whatsapp.exe", "whatsapp:"],
+    "chatgpt": ["chatgpt.exe", "openai-chatgpt:"],
+    "gemini": ["msedge.exe"],
+    "terminal": ["wt.exe"],
+    "teams": ["ms-teams.exe", "teams.exe"],
+    "slack": ["slack.exe"],
+    "outlook": ["outlook.exe", "olk.exe"],
+    "notion": ["notion.exe"],
+    "obsidian": ["obsidian.exe"],
     "vlc": ["vlc.exe"],
+}
+
+# Safe whitelisted desktop app shortcuts (no arbitrary shell or raw key injection)
+_SAFE_DESKTOP_SHORTCUTS: dict[str, tuple[int, ...]] = {
+    "new_chat": (0x11, 0x10, 0x4F),  # Ctrl + Shift + O (ChatGPT desktop new chat)
+    "search": (0x11, 0x4B),          # Ctrl + K (quick search / switcher in VS Code, Discord, ChatGPT)
+    "new_tab": (0x11, 0x54),         # Ctrl + T
+    "command_palette": (0x11, 0x10, 0x50),  # Ctrl + Shift + P (VS Code)
 }
 
 # Windows virtual-key codes for media & volume control
@@ -191,6 +211,21 @@ class DesktopAgentPlugin(BaseAgentPlugin):
                 permission_tier=PermissionTier.REQUIRES_CONFIRMATION,
                 source="desktop",
                 handler=self.tool_media_control,
+            ),
+            ToolDefinition(
+                name="desktop_window_control",
+                description=(
+                    "List open Windows desktop windows, focus/switch to a running app (VS Code, File Explorer, "
+                    "ChatGPT desktop, Discord, WhatsApp, etc.), or send a safe whitelisted app shortcut."
+                ),
+                parameters={
+                    "action": {"type": "string", "required": False, "description": "'list', 'focus', or 'shortcut'."},
+                    "app_name": {"type": "string", "required": False, "description": "Window title or app name to focus."},
+                    "shortcut": {"type": "string", "required": False, "description": "Safe shortcut: 'new_chat', 'search', 'new_tab', or 'command_palette'."},
+                },
+                permission_tier=PermissionTier.REQUIRES_CONFIRMATION,
+                source="desktop",
+                handler=self.tool_desktop_window_control,
             ),
         ]
 
@@ -474,4 +509,146 @@ class DesktopAgentPlugin(BaseAgentPlugin):
             "executed": True,
             "action": action,
             "steps": repeat,
+        }
+
+    def _enumerate_windows(self) -> list[dict[str, Any]]:
+        """Enumerate visible top-level desktop windows on Windows via Win32 EnumWindows."""
+        if platform.system() != "Windows":
+            return []
+        windows: list[dict[str, Any]] = []
+        try:
+            user32 = ctypes.windll.user32
+            enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+            def _cb(hwnd: int, _lparam: int) -> bool:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length <= 0:
+                    return True
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                title = buf.value.strip()
+                if title:
+                    windows.append({"hwnd": int(hwnd), "title": title})
+                return True
+
+            user32.EnumWindows(enum_proc(_cb), 0)
+        except Exception:
+            return []
+        return windows[:40]
+
+    def _focus_hwnd(self, hwnd: int) -> bool:
+        if platform.system() != "Windows":
+            return False
+        try:
+            user32 = ctypes.windll.user32
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            return bool(user32.SetForegroundWindow(hwnd))
+        except Exception:
+            return False
+
+    def _send_vk_combo(self, vk_codes: tuple[int, ...]) -> bool:
+        if platform.system() != "Windows":
+            return False
+        try:
+            user32 = ctypes.windll.user32
+            keyup = 0x0002
+            for vk in vk_codes:
+                user32.keybd_event(vk, 0, 0, 0)
+            for vk in reversed(vk_codes):
+                user32.keybd_event(vk, 0, keyup, 0)
+            return True
+        except Exception:
+            return False
+
+    def tool_desktop_window_control(self, args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action") or "focus").strip().lower()
+        app_name = str(args.get("app_name") or "").strip()
+        shortcut = str(args.get("shortcut") or "").strip().lower()
+
+        if action == "list":
+            wins = self._enumerate_windows()
+            return {
+                "source_type": "local_system",
+                "ok": True,
+                "action": "list",
+                "count": len(wins),
+                "windows": wins,
+                "detail": (
+                    f"Found {len(wins)} open window(s)."
+                    if wins
+                    else "No desktop windows enumerated (Windows host required)."
+                ),
+            }
+
+        if not app_name:
+            return {"source_type": "local_system", "ok": False, "detail": "Specify which desktop app or window to control."}
+
+        wins = self._enumerate_windows()
+        low_target = app_name.lower()
+        aliases = {
+            "vs code": ("visual studio code", "code"),
+            "vscode": ("visual studio code", "code"),
+            "file explorer": ("file explorer", "explorer"),
+            "explorer": ("file explorer", "explorer"),
+            "chatgpt": ("chatgpt",),
+            "whatsapp": ("whatsapp",),
+            "discord": ("discord",),
+        }
+        needles = aliases.get(low_target, (low_target,))
+        matched = next((w for w in wins if any(n in w["title"].lower() for n in needles)), None)
+
+        if matched is not None:
+            focused = self._focus_hwnd(matched["hwnd"])
+            if action == "shortcut":
+                combo = _SAFE_DESKTOP_SHORTCUTS.get(shortcut)
+                if not combo:
+                    return {
+                        "source_type": "local_system",
+                        "ok": False,
+                        "detail": f"Unsupported shortcut '{shortcut}'. Allowed: {', '.join(sorted(_SAFE_DESKTOP_SHORTCUTS))}.",
+                    }
+                sent = self._send_vk_combo(combo)
+                return {
+                    "source_type": "local_system",
+                    "ok": bool(focused and sent),
+                    "action": "shortcut",
+                    "app_name": app_name,
+                    "window_title": matched["title"],
+                    "shortcut": shortcut,
+                    "detail": f"Triggered '{shortcut}' in {matched['title']}." if (focused and sent) else f"Could not send shortcut to {app_name}.",
+                }
+            return {
+                "source_type": "local_system",
+                "ok": focused,
+                "action": "focus",
+                "focused": focused,
+                "app_name": app_name,
+                "window_title": matched["title"],
+                "detail": f"Brought {matched['title']} to the front." if focused else f"Found {matched['title']}, but Windows blocked focus.",
+            }
+
+        # Not currently open: launch if approved
+        if low_target in APPROVED_WINDOWS_APPS:
+            launch_res = self.tool_open_application({"app_name": low_target})
+            return {
+                "source_type": "local_system",
+                "ok": bool(launch_res.get("opened")),
+                "action": "launch",
+                "focused": False,
+                "app_name": app_name,
+                "detail": (
+                    f"Launched {app_name}. Ready when you are."
+                    if launch_res.get("opened")
+                    else str(launch_res.get("detail") or f"Could not launch {app_name}.")
+                ),
+            }
+
+        return {
+            "source_type": "local_system",
+            "ok": False,
+            "action": action,
+            "app_name": app_name,
+            "detail": f"Couldn't find an open window or approved app named '{app_name}'.",
         }

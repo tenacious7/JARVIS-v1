@@ -22,6 +22,7 @@ from agents.desktop.spotify_controller import (
     SpotifyInstallInfo,
     _PS_GSMTC_ACTION_TEMPLATE,
     _PS_GSMTC_QUERY,
+    _PS_SPOTIFY_CLICK_PLAY_TEMPLATE,
 )
 from ai.llm_client import BaseLLMProvider, ChatResponse, LocalModelInfo, StreamChunk
 from core.intent_router import IntentRouter, IntentType
@@ -109,6 +110,14 @@ class _RetryableSpotifyController(SpotifyController):
         # Simulate Windows GSMTC failing to start/skip so desktop shortcut retry is exercised
         return True, f"Sent '{action}' directly to Spotify media session."
 
+    def click_spotify_play_button(
+        self,
+        query: str = "",
+        uri_used: str | None = None,
+        click_mode: str = "invoke",
+    ) -> tuple[bool, str]:
+        return False, "Mock UIA skipped."
+
     def trigger_spotify_desktop_shortcut(self, action: str, uri_used: str | None = None) -> tuple[bool, str]:
         self.shortcut_calls.append((action, uri_used))
         if action in ("play", "resume") and self.shortcut_succeeds:
@@ -186,6 +195,61 @@ class TestVoiceRealtimeAndSpotifyFixes(unittest.TestCase):
         stuck_res = sp_stuck.execute(action="next")
         self.assertFalse(stuck_res["playback_verified"])
         self.assertIn("could not switch", stuck_res["detail"].lower())
+
+    def test_spotify_play_song_clicks_play_button_and_verifies_track_switch(self) -> None:
+        # Verify Windows UI Automation PowerShell script uses DPI awareness, foreground focus, and UIA
+        self.assertIn("UIAutomationClient", _PS_SPOTIFY_CLICK_PLAY_TEMPLATE)
+        self.assertIn("SetProcessDPIAware", _PS_SPOTIFY_CLICK_PLAY_TEMPLATE)
+        self.assertIn("SetForegroundWindow", _PS_SPOTIFY_CLICK_PLAY_TEMPLATE)
+        self.assertIn("InvokePattern", _PS_SPOTIFY_CLICK_PLAY_TEMPLATE)
+
+        class _UIAClickSpotifyController(_RetryableSpotifyController):
+            def __init__(self, *, start_on_mode: str = "mouse", initially_playing: bool = False) -> None:
+                super().__init__(shortcut_succeeds=False, track_changes_on_shortcut=False)
+                self.start_on_mode = start_on_mode
+                self.playing = initially_playing
+                self.title = "Old Song" if initially_playing else ""
+                self.artist = "Old Artist" if initially_playing else ""
+                self.uia_calls: list[tuple[str, str | None, str]] = []
+
+            def click_spotify_play_button(
+                self,
+                query: str = "",
+                uri_used: str | None = None,
+                click_mode: str = "invoke",
+            ) -> tuple[bool, str]:
+                self.uia_calls.append((query, uri_used, click_mode))
+                if click_mode == self.start_on_mode:
+                    self.playing = True
+                    self.title = "Love Nwantiti (ah ah ah)"
+                    self.artist = "CKay"
+                    return True, f"Clicked Play ({click_mode})."
+                if self.start_on_mode == "never":
+                    return False, "No Play button found."
+                return True, f"Invoked Play ({click_mode}) without playback yet."
+
+        # Scenario 1: Spotify paused -> UIA invoke didn't start CEF playback -> automatic mouse click starts Love Nwantiti
+        sp = _UIAClickSpotifyController(start_on_mode="mouse", initially_playing=False)
+        res = sp.execute(action="play_song", query="love nawati")
+        self.assertTrue(res["playback_verified"])
+        self.assertTrue(res["playback_started"])
+        self.assertIn("Love Nwantiti", res["detail"])
+        self.assertEqual([m for _, _, m in sp.uia_calls], ["invoke", "mouse"])
+        self.assertEqual(sp.uri_calls, ["spotify:search:love%20nawati"])
+
+        # Scenario 2: Another song was ALREADY playing -> UIA mouse click switches to Love Nwantiti
+        sp_switch = _UIAClickSpotifyController(start_on_mode="mouse", initially_playing=True)
+        res_switch = sp_switch.execute(action="play_song", query="love nawati")
+        self.assertTrue(res_switch["playback_verified"])
+        self.assertIn("Love Nwantiti", res_switch["detail"])
+        self.assertEqual([m for _, _, m in sp_switch.uia_calls], ["invoke", "mouse"])
+
+        # Scenario 3: Another song was ALREADY playing and clicking Play failed -> MUST NOT pretend new song started
+        sp_failed = _UIAClickSpotifyController(start_on_mode="never", initially_playing=True)
+        res_failed = sp_failed.execute(action="play_song", query="love nawati")
+        self.assertFalse(res_failed["playback_verified"])
+        self.assertFalse(res_failed["playback_started"])
+        self.assertIn("still playing Old Song", res_failed["detail"])
 
     def test_tts_never_speaks_json_tool_calls_or_spotify_uris(self) -> None:
         samples = [
@@ -339,6 +403,19 @@ class TestVoiceRealtimeAndSpotifyFixes(unittest.TestCase):
             stt.set_model_path("data/models/whisper/ggml-base.en.bin")
             self.assertEqual(stt.model_path.name, "ggml-base.en.bin")
             self.assertEqual(stt.previous_model_path.name, "ggml-tiny.en.bin")
+
+            # If configured ggml-base.en.bin is missing on disk, auto-fallback to installed ggml-tiny.en.bin
+            (wdir / "ggml-base.en.bin").unlink()
+            stt_fallback = WhisperCppSTT(
+                {
+                    "enabled": True,
+                    "model_path": "data/models/whisper/ggml-base.en.bin",
+                    "previous_model_path": "data/models/whisper/ggml-tiny.en.bin",
+                },
+                project_root=root,
+            )
+            self.assertIsNotNone(stt_fallback.model_path)
+            self.assertEqual(stt_fallback.model_path.name, "ggml-tiny.en.bin")
 
     def test_piper1_gpl_synthesize_wav_and_noise_free_speech_filter(self) -> None:
         from unittest import mock

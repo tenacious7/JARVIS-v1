@@ -157,6 +157,14 @@ class MockSpotifyController(SpotifyController):
             return True, f"Mock GSMTC '{action}' sent."
         return False, f"Mock unsupported command '{action}'."
 
+    def click_spotify_play_button(
+        self,
+        query: str = "",
+        uri_used: str | None = None,
+        click_mode: str = "invoke",
+    ) -> tuple[bool, str]:
+        return False, "Mock UIA skipped."
+
 
 class TestPhase4PermissionsAndSpotify(unittest.TestCase):
     def setUp(self) -> None:

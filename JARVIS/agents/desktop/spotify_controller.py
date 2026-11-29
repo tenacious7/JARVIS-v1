@@ -131,16 +131,64 @@ $ok = Await ($target.__METHOD__()) ([bool])
 } | ConvertTo-Json -Compress
 """
 
-_PS_SPOTIFY_SHORTCUT_TEMPLATE = r"""
-$ErrorActionPreference = 'Stop'
-$procs = Get-Process -Name Spotify -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }
-if (-not $procs) {
+_PS_WIN32_FOCUS_HELPER = r"""
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class JarvisWin32Spotify {
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+}
+"@ -ErrorAction SilentlyContinue
+
+function Focus-SpotifyWindow($hwnd) {
+    if ([JarvisWin32Spotify]::IsIconic($hwnd)) {
+        [JarvisWin32Spotify]::ShowWindow($hwnd, 9) | Out-Null
+    } else {
+        [JarvisWin32Spotify]::ShowWindow($hwnd, 5) | Out-Null
+    }
+    $fg = [JarvisWin32Spotify]::GetForegroundWindow()
+    $dummy = [uint32]0
+    $fgTid = [JarvisWin32Spotify]::GetWindowThreadProcessId($fg, [ref]$dummy)
+    $curTid = [JarvisWin32Spotify]::GetCurrentThreadId()
+    $attached = $false
+    if ($fgTid -ne 0 -and $fgTid -ne $curTid) {
+        $attached = [JarvisWin32Spotify]::AttachThreadInput($fgTid, $curTid, $true)
+    }
+    [JarvisWin32Spotify]::BringWindowToTop($hwnd) | Out-Null
+    $ok = [JarvisWin32Spotify]::SetForegroundWindow($hwnd)
+    if ($attached) {
+        [JarvisWin32Spotify]::AttachThreadInput($fgTid, $curTid, $false) | Out-Null
+    }
+    return ([JarvisWin32Spotify]::GetForegroundWindow() -eq $hwnd) -or $ok
+}
+"""
+
+_PS_SPOTIFY_SHORTCUT_TEMPLATE = (
+    "$ErrorActionPreference = 'Stop'\n"
+    + _PS_WIN32_FOCUS_HELPER
+    + r"""
+$procs = @(Get-Process -Name Spotify -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 })
+if (-not $procs -or $procs.Count -eq 0) {
     @{ focused = $false; sent = $false } | ConvertTo-Json -Compress
     exit 0
 }
 $wshell = New-Object -ComObject WScript.Shell
 $focused = $false
 foreach ($p in $procs) {
+    if (Focus-SpotifyWindow $p.MainWindowHandle) {
+        $focused = $true
+        break
+    }
     if ($wshell.AppActivate($p.Id)) {
         $focused = $true
         break
@@ -157,6 +205,162 @@ if ($focused) {
     @{ focused = $false; sent = $false } | ConvertTo-Json -Compress
 }
 """
+)
+
+# Uses built-in Windows UI Automation (.NET UIAutomationClient) to locate and click
+# Spotify Desktop's actual Play button on Search Results / Track / Playlist / Artist views.
+_PS_SPOTIFY_CLICK_PLAY_TEMPLATE = (
+    "$ErrorActionPreference = 'Stop'\n"
+    "Add-Type -AssemblyName UIAutomationClient\n"
+    "Add-Type -AssemblyName UIAutomationTypes\n"
+    + _PS_WIN32_FOCUS_HELPER
+    + r"""
+[JarvisWin32Spotify]::SetProcessDPIAware() | Out-Null
+$queryTokens = @(__QUERY_TOKENS__)
+$preferContent = __PREFER_CONTENT__
+$clickMode = '__CLICK_MODE__'
+
+$procs = @(Get-Process -Name Spotify -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 })
+if (-not $procs -or $procs.Count -eq 0) {
+    @{ found = $false; clicked = $false; reason = 'no_spotify_window' } | ConvertTo-Json -Compress
+    exit 0
+}
+
+$targetProc = $procs | Sort-Object { -([string]$_.MainWindowTitle).Length } | Select-Object -First 1
+$hwnd = $targetProc.MainWindowHandle
+$focused = Focus-SpotifyWindow $hwnd
+if (-not $focused) {
+    $wshell = New-Object -ComObject WScript.Shell
+    $focused = [bool]$wshell.AppActivate($targetProc.Id)
+}
+Start-Sleep -Milliseconds 250
+
+$root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+if (-not $root) {
+    @{ found = $false; clicked = $false; focused = $focused; reason = 'no_uia_root' } | ConvertTo-Json -Compress
+    exit 0
+}
+$winRect = $root.Current.BoundingRectangle
+$contentTop = $winRect.Top + 60
+$contentBottom = $winRect.Bottom - 125
+$contentLeft = $winRect.Left + [Math]::Min(240, [int]($winRect.Width * 0.22))
+
+$btnCond = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+    [System.Windows.Automation.ControlType]::Button
+)
+
+$candidates = @()
+# Chromium/CEF initializes its UIA tree lazily on the first WM_GETOBJECT query, so retry briefly.
+for ($attempt = 0; $attempt -lt 4; $attempt++) {
+    $allButtons = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+    $foundList = @()
+    foreach ($btn in $allButtons) {
+        try {
+            $name = [string]$btn.Current.Name
+            if (-not $name) { continue }
+            if ($name -notmatch '(?i)^Play(?:\s|$)') { continue }
+            if ($name -match '(?i)^Play(?:\s+(?:queue|next|previous|later|back)|/Pause)') { continue }
+            if (-not $btn.Current.IsEnabled) { continue }
+            $rect = $btn.Current.BoundingRectangle
+            if ([double]::IsInfinity($rect.Left) -or [double]::IsNaN($rect.Left) -or $rect.Width -le 0 -or $rect.Height -le 0) { continue }
+            $isContent = ($rect.Top -ge $contentTop -and $rect.Top -lt $contentBottom)
+            $inMainPane = ($isContent -and $rect.Left -ge $contentLeft)
+            $tokenScore = 0
+            $lowerName = $name.ToLowerInvariant()
+            foreach ($tok in $queryTokens) {
+                if ($tok -and $lowerName.Contains($tok)) { $tokenScore += 10 }
+            }
+            $foundList += [PSCustomObject]@{
+                Element = $btn
+                Name = $name
+                Rect = $rect
+                IsContent = $isContent
+                InMainPane = $inMainPane
+                TokenScore = $tokenScore
+            }
+        } catch {}
+    }
+    $hasDesired = if ($preferContent) {
+        (@($foundList | Where-Object { $_.IsContent })).Count -gt 0
+    } else {
+        $foundList.Count -gt 0
+    }
+    if ($hasDesired) {
+        $candidates = $foundList
+        break
+    }
+    Start-Sleep -Milliseconds 450
+}
+
+if (-not $candidates -or $candidates.Count -eq 0) {
+    @{ found = $false; clicked = $false; focused = $focused; reason = 'no_play_button_found' } | ConvertTo-Json -Compress
+    exit 0
+}
+
+$chosen = $null
+if ($preferContent) {
+    $pool = @($candidates | Where-Object { $_.InMainPane })
+    if ($pool.Count -eq 0) {
+        $pool = @($candidates | Where-Object { $_.IsContent })
+    }
+    if ($pool.Count -gt 0) {
+        $chosen = $pool | Sort-Object @{Expression={ -$_.TokenScore }}, @{Expression={ $_.Rect.Top }}, @{Expression={ $_.Rect.Left }} | Select-Object -First 1
+    }
+} else {
+    $barPool = @($candidates | Where-Object { -not $_.IsContent })
+    if ($barPool.Count -gt 0) {
+        $chosen = $barPool | Select-Object -First 1
+    } else {
+        $chosen = $candidates | Select-Object -First 1
+    }
+}
+
+if (-not $chosen) {
+    @{ found = $false; clicked = $false; focused = $focused; reason = 'no_matching_content_play_button' } | ConvertTo-Json -Compress
+    exit 0
+}
+
+$clicked = $false
+$method = ''
+if ($clickMode -ne 'mouse') {
+    try {
+        $patternObj = $null
+        if ($chosen.Element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$patternObj)) {
+            ([System.Windows.Automation.InvokePattern]$patternObj).Invoke()
+            $clicked = $true
+            $method = 'invoke'
+        }
+    } catch {}
+}
+
+if (-not $clicked) {
+    $focused = Focus-SpotifyWindow $hwnd
+    Start-Sleep -Milliseconds 150
+    if ([JarvisWin32Spotify]::GetForegroundWindow() -eq $hwnd) {
+        $cx = [int]($chosen.Rect.Left + ($chosen.Rect.Width / 2.0))
+        $cy = [int]($chosen.Rect.Top + ($chosen.Rect.Height / 2.0))
+        [JarvisWin32Spotify]::SetCursorPos($cx, $cy) | Out-Null
+        Start-Sleep -Milliseconds 120
+        [JarvisWin32Spotify]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 50
+        [JarvisWin32Spotify]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+        $clicked = $true
+        $method = 'mouse'
+    }
+}
+
+@{
+    found = $true
+    clicked = $clicked
+    focused = $focused
+    method = $method
+    name = $chosen.Name
+    is_content_button = [bool]$chosen.IsContent
+    candidate_count = $candidates.Count
+} | ConvertTo-Json -Compress
+"""
+)
 
 _GSMTC_METHODS: dict[str, str] = {
     "play": "TryPlayAsync",
@@ -296,7 +500,11 @@ class SpotifyController:
 
         try:
             if install.method == "exe" and install.executable_path:
-                subprocess.Popen([install.executable_path], shell=False)
+                # Enable Chromium renderer accessibility so UI Automation can immediately locate Play buttons.
+                subprocess.Popen(
+                    [install.executable_path, "--force-renderer-accessibility"],
+                    shell=False,
+                )
                 return True, f"Launched Spotify from {install.executable_path}."
             if install.method == "uri" and self._platform == "Windows":
                 os.startfile("spotify:")  # type: ignore[attr-defined]
@@ -364,6 +572,80 @@ class SpotifyController:
                 detail=f"Media session check failed: {exc}",
             )
 
+    @staticmethod
+    def _extract_safe_query_tokens(query: str) -> list[str]:
+        return [tok for tok in re.findall(r"[A-Za-z0-9]{2,}", (query or "").lower())][:6]
+
+    @classmethod
+    def _did_requested_playback_start(
+        cls,
+        before_state: MediaSessionState,
+        after_state: MediaSessionState,
+        act: str,
+        query: str,
+        uri_used: str | None,
+    ) -> bool:
+        """Verify playback is active, and when requesting specific content while another song was already playing, ensure the track changed or matches."""
+        if not (after_state.verified and after_state.playback_status == "Playing"):
+            return False
+        if (
+            act in ("play_song", "play_artist", "play_playlist", "play_favourite")
+            and uri_used
+            and before_state.verified
+            and before_state.playback_status == "Playing"
+            and before_state.title
+            and after_state.title == before_state.title
+            and after_state.artist == before_state.artist
+        ):
+            tokens = cls._extract_safe_query_tokens(query)
+            haystack = f"{after_state.title} {after_state.artist}".lower()
+            if tokens and not any(tok in haystack for tok in tokens):
+                return False
+        return True
+
+    def click_spotify_play_button(
+        self,
+        query: str = "",
+        uri_used: str | None = None,
+        click_mode: str = "invoke",
+    ) -> tuple[bool, str]:
+        """Locate and click Spotify Desktop's Play button on Windows via UI Automation."""
+        if self._platform != "Windows":
+            return False, "Spotify UI Automation Play click requires Windows."
+        if not shutil.which("powershell"):
+            return False, "Windows PowerShell is unavailable for Spotify UI Automation."
+
+        tokens = self._extract_safe_query_tokens(query)
+        ps_tokens = ", ".join(f"'{tok}'" for tok in tokens)
+        prefer_content = "$true" if uri_used else "$false"
+        safe_mode = "mouse" if click_mode == "mouse" else "invoke"
+
+        script = (
+            _PS_SPOTIFY_CLICK_PLAY_TEMPLATE
+            .replace("__QUERY_TOKENS__", ps_tokens)
+            .replace("__PREFER_CONTENT__", prefer_content)
+            .replace("__CLICK_MODE__", safe_mode)
+        )
+        try:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", script],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                shell=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                data = json.loads(proc.stdout.strip())
+                if data.get("clicked"):
+                    btn_name = str(data.get("name") or "Play")
+                    method = str(data.get("method") or safe_mode)
+                    return True, f"Clicked Spotify '{btn_name}' button via UI Automation ({method})."
+                reason = str(data.get("reason") or "play_button_not_clicked")
+                return False, f"Spotify UI Automation did not click Play ({reason})."
+        except Exception as exc:
+            return False, f"Spotify UI Automation Play click failed: {exc}"
+        return False, "Spotify UI Automation did not find a clickable Play button."
+
     def trigger_spotify_desktop_shortcut(
         self,
         action: str,
@@ -385,10 +667,12 @@ class SpotifyController:
         if not keys:
             return False, f"No desktop shortcut mapped for '{action}'."
 
-        # If we just navigated directly to a track/playlist URI, Enter activates focused track/play;
-        # Space toggles playback cleanly once loaded.
-        if action == "play" and uri_used and uri_used.startswith(("spotify:track:", "spotify:playlist:")):
-            keys = "{ENTER}"
+        # Never send bare Space on a search results page (it types into the focused search box).
+        if action == "play" and uri_used:
+            if uri_used.startswith("spotify:search:"):
+                keys = "{ESC}{ENTER}"
+            elif uri_used.startswith(("spotify:track:", "spotify:playlist:", "spotify:artist:", "spotify:collection:")):
+                keys = "{ENTER}"
 
         script = _PS_SPOTIFY_SHORTCUT_TEMPLATE.replace("__KEYS__", keys)
         try:
@@ -725,6 +1009,9 @@ class SpotifyController:
                 "detail": launch_detail,
             }
 
+        # Capture pre-navigation state so we can tell whether a new song actually started playing
+        before_state = self.query_media_session()
+
         # Step 2: Deep-link navigation if specific content was requested
         uri_opened = False
         uri_used: str | None = None
@@ -744,47 +1031,109 @@ class SpotifyController:
                         "playback_verified": False,
                         "detail": uri_detail,
                     }
-                # Give Spotify Desktop enough time to render the navigated track/playlist/search view
-                self._sleep(1.8)
+                # Give Spotify Desktop enough time to render the search/track/playlist view and its Play button
+                self._sleep(2.4 if not was_running else 2.0)
 
-        # Step 3: Trigger Windows Spotify media session command for playback/transport
-        before_state = self.query_media_session()
+        # Step 3: Trigger Spotify playback (UI Automation Play button first for opened URIs, then GSMTC/shortcut fallback)
         cmd_action = act
         if act in ("play_song", "play_artist", "play_playlist", "play_liked", "play_favourite"):
             cmd_action = "play"
 
         cmd_sent = False
         cmd_detail = ""
-        if cmd_action in ("play", "resume") and before_state.verified and before_state.playback_status == "Playing" and not uri_used:
-            cmd_sent = True
-            cmd_detail = "Spotify is already playing."
-        elif cmd_action in ("pause", "stop") and before_state.verified and before_state.playback_status in ("Paused", "Stopped"):
-            cmd_sent = True
-            cmd_detail = f"Spotify is already {before_state.playback_status.lower()}."
-        else:
-            cmd_sent, cmd_detail = self.send_media_session_command(cmd_action)
-            self._sleep(0.7)
+        after_state = before_state
+        is_playing = False
+        requested_playing = False
 
-        # Step 4: Verify actual Spotify playback state via Windows GSMTC, retrying with foreground shortcut if needed
-        after_state = self.query_media_session()
-        is_playing = after_state.verified and after_state.playback_status == "Playing"
+        if cmd_action == "play" and uri_used and self._platform == "Windows":
+            # Clicking the Play button on the opened Spotify search/track/playlist page starts the requested song
+            # instead of resuming an unrelated previous track via GSMTC.
+            uia_ok, uia_detail = self.click_spotify_play_button(
+                query=effective_query,
+                uri_used=uri_used,
+                click_mode="invoke",
+            )
+            if uia_ok:
+                cmd_sent = True
+                cmd_detail = uia_detail
+                self._sleep(0.9)
+                after_state = self.query_media_session()
+                requested_playing = self._did_requested_playback_start(
+                    before_state, after_state, act, effective_query, uri_used
+                )
+                is_playing = after_state.verified and after_state.playback_status == "Playing"
+                if not requested_playing:
+                    # Some Electron/CEF Play buttons ignore UIA InvokePattern until hovered & mouse-clicked.
+                    mouse_ok, mouse_detail = self.click_spotify_play_button(
+                        query=effective_query,
+                        uri_used=uri_used,
+                        click_mode="mouse",
+                    )
+                    if mouse_ok:
+                        cmd_sent = True
+                        cmd_detail = mouse_detail
+                        self._sleep(0.9)
+                        after_state = self.query_media_session()
+                        requested_playing = self._did_requested_playback_start(
+                            before_state, after_state, act, effective_query, uri_used
+                        )
+                        is_playing = after_state.verified and after_state.playback_status == "Playing"
+
+        if not requested_playing:
+            if cmd_action in ("play", "resume") and before_state.verified and before_state.playback_status == "Playing" and not uri_used:
+                cmd_sent = True
+                cmd_detail = "Spotify is already playing."
+            elif cmd_action in ("pause", "stop") and before_state.verified and before_state.playback_status in ("Paused", "Stopped"):
+                cmd_sent = True
+                cmd_detail = f"Spotify is already {before_state.playback_status.lower()}."
+            else:
+                sent_gsmtc, detail_gsmtc = self.send_media_session_command(cmd_action)
+                if sent_gsmtc:
+                    cmd_sent = True
+                    cmd_detail = detail_gsmtc
+                self._sleep(0.7)
+
+            # Step 4: Verify actual Spotify playback state via Windows GSMTC, retrying with desktop triggers if needed
+            after_state = self.query_media_session()
+            is_playing = after_state.verified and after_state.playback_status == "Playing"
+            requested_playing = self._did_requested_playback_start(
+                before_state, after_state, act, effective_query, uri_used
+            )
+
         is_paused = after_state.verified and after_state.playback_status in ("Paused", "Stopped")
 
-        if cmd_action in ("play", "resume") and not is_playing and self._platform == "Windows":
-            # Retry once by focusing Spotify Desktop and sending Enter/Space play trigger
-            retry_ok, retry_detail = self.trigger_spotify_desktop_shortcut("play", uri_used=uri_used)
-            if retry_ok:
-                cmd_sent = True
-                cmd_detail = retry_detail
-                self._sleep(0.8)
-                after_state = self.query_media_session()
-                is_playing = after_state.verified and after_state.playback_status == "Playing"
-                if not is_playing and uri_used:
-                    # Second gentle fallback: Space toggles play on focused Spotify playlist/track views
-                    self.trigger_spotify_desktop_shortcut("resume", uri_used=None)
-                    self._sleep(0.7)
+        if cmd_action in ("play", "resume") and not requested_playing and self._platform == "Windows":
+            # If resume/play had no URI and GSMTC failed, try clicking the bottom player-bar Play button via UIA.
+            if not uri_used:
+                bar_ok, bar_detail = self.click_spotify_play_button(query="", uri_used=None, click_mode="invoke")
+                if bar_ok:
+                    cmd_sent = True
+                    cmd_detail = bar_detail
+                    self._sleep(0.8)
                     after_state = self.query_media_session()
                     is_playing = after_state.verified and after_state.playback_status == "Playing"
+                    requested_playing = is_playing
+
+            if not requested_playing:
+                retry_ok, retry_detail = self.trigger_spotify_desktop_shortcut("play", uri_used=uri_used)
+                if retry_ok:
+                    cmd_sent = True
+                    cmd_detail = retry_detail
+                    self._sleep(0.8)
+                    after_state = self.query_media_session()
+                    is_playing = after_state.verified and after_state.playback_status == "Playing"
+                    requested_playing = self._did_requested_playback_start(
+                        before_state, after_state, act, effective_query, uri_used
+                    )
+                    if not requested_playing and uri_used and not uri_used.startswith("spotify:search:"):
+                        # Second gentle fallback: Space toggles play on focused track/playlist views (never search input)
+                        self.trigger_spotify_desktop_shortcut("resume", uri_used=None)
+                        self._sleep(0.7)
+                        after_state = self.query_media_session()
+                        is_playing = after_state.verified and after_state.playback_status == "Playing"
+                        requested_playing = self._did_requested_playback_start(
+                            before_state, after_state, act, effective_query, uri_used
+                        )
 
         if cmd_action in ("next", "previous"):
             track_changed = (
@@ -864,7 +1213,7 @@ class SpotifyController:
             if after_state.title
             else ""
         )
-        if is_playing:
+        if requested_playing:
             if track_desc:
                 detail = f"Now playing {track_desc} (verified playing)."
             elif target_label:
@@ -872,7 +1221,12 @@ class SpotifyController:
             else:
                 detail = "Spotify is now verified playing."
         else:
-            if target_label:
+            if target_label and is_playing and track_desc:
+                detail = (
+                    f"Opened Spotify for '{target_label}', but Spotify is still playing {track_desc}. "
+                    "Click Play in Spotify to switch to the requested track."
+                )
+            elif target_label:
                 detail = (
                     f"Opened Spotify for '{target_label}', but could not verify that playback started "
                     f"(status: {after_state.playback_status}). Click Play in Spotify if audio did not start."
@@ -893,8 +1247,8 @@ class SpotifyController:
                 "uri_opened": uri_opened,
                 "target": target_label,
                 "command_sent": cmd_sent,
-                "playback_started": is_playing,
-                "playback_verified": is_playing,
+                "playback_started": requested_playing,
+                "playback_verified": requested_playing,
                 "media_session": after_state.to_dict(),
                 "detail": detail,
             },

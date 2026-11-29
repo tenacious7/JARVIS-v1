@@ -40,24 +40,27 @@
     ttsQueue: [],
     ttsActiveControllers: [],
     ttsPlaying: false,
+    ttsPending: false,
     ttsWarmupTriggered: false,
     assistantStateTimer: null,
     // Real-time conversational voice mode (Pipecat-style full-duplex turn loop with barge-in)
     rtActive: false,
     rtPhase: "idle", // idle | listening | hearing | transcribing | thinking | speaking
     rtMuted: false,
-    rtNoiseFloor: 0.004,
+    rtNoiseFloor: 0.0035,
     rtPreRoll: [],
     rtSpeechChunks: [],
     rtSpeakingDetected: false,
     rtVoicedMs: 0,
     rtSilenceMs: 0,
     rtUtteranceMs: 0,
+    rtUtterancePeakRms: 0,
     rtBargeInMs: 0,
     rtStream: null,
     rtAudioCtx: null,
     rtSource: null,
     rtProcessor: null,
+    rtZeroGain: null,
     rtTranscribing: false,
     rtCaption: "",
     rtCooldownUntil: 0,
@@ -95,6 +98,7 @@
     rtVoiceState: document.getElementById("rt-voice-state"),
     rtVoiceHint: document.getElementById("rt-voice-hint"),
     rtVoiceCaption: document.getElementById("rt-voice-caption"),
+    btnRtSend: document.getElementById("btn-rt-send"),
     btnRtMute: document.getElementById("btn-rt-mute"),
     btnRtStop: document.getElementById("btn-rt-stop"),
     voiceBanner: document.getElementById("voice-banner"),
@@ -1140,9 +1144,10 @@
       if (!slot) {
         if (streamFinished) {
           state.ttsPlaying = false;
+          state.ttsPending = false;
           el.btnInterruptSpeech.classList.add("hidden");
           if (state.rtActive) {
-            state.rtCooldownUntil = Date.now() + 350;
+            state.rtCooldownUntil = Date.now() + 550;
             setRealtimePhase("listening");
           } else if (!state.generating && state.voiceState === "idle") {
             setAssistantState("completed");
@@ -1198,6 +1203,7 @@
 
     const enqueueSentence = (sentence) => {
       if (runId !== state.ttsRunId || !sentence) return;
+      state.ttsPending = true;
       slots.push({
         seq: slots.length,
         text: sentence,
@@ -1458,6 +1464,7 @@
   function stopBrowserAudio() {
     state.ttsRunId += 1;
     state.ttsPlaying = false;
+    state.ttsPending = false;
     for (const ctrl of state.ttsActiveControllers) {
       try { ctrl.abort(); } catch (_) {}
     }
@@ -1517,7 +1524,7 @@
       const av = Math.abs(v);
       if (av > peak) peak = av;
     }
-    const gain = peak > 0.012 ? Math.min(6.0, 0.75 / peak) : 1.0;
+    const gain = peak > 0.003 ? Math.min(12.0, 0.75 / peak) : 1.0;
 
     const ratio = inputSampleRate / targetRate;
     const newLen = Math.max(1, Math.floor(merged.length / ratio));
@@ -1671,8 +1678,13 @@
     });
     const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
     const ctx = new AudioContextCtor();
+    if (ctx.state === "suspended") {
+      await ctx.resume().catch(() => {});
+    }
     const src = ctx.createMediaStreamSource(stream);
     const proc = ctx.createScriptProcessor(4096, 1, 1);
+    const zeroGain = ctx.createGain();
+    zeroGain.gain.value = 0;
 
     // Handle unexpected microphone disconnect gracefully without discarding prior segments
     stream.getAudioTracks().forEach((track) => {
@@ -1684,7 +1696,7 @@
       };
     });
 
-    const VAD_RMS_THRESHOLD = 0.014;
+    const VAD_RMS_THRESHOLD = 0.010;
     const SILENCE_SPLIT_MS = 1150;
     const MAX_CHUNK_MS = 15000;
 
@@ -1723,7 +1735,8 @@
     };
 
     src.connect(proc);
-    proc.connect(ctx.destination);
+    proc.connect(zeroGain);
+    zeroGain.connect(ctx.destination);
 
     state.mediaStream = stream;
     state.audioCtx = ctx;
@@ -2001,6 +2014,10 @@
     const stateText = state.rtMuted ? "Microphone muted" : (customLabel || labels[state.rtPhase] || "Listening...");
     if (el.rtVoiceState) el.rtVoiceState.textContent = stateText;
     if (el.btnRtMute) el.btnRtMute.textContent = state.rtMuted ? "Unmute" : "Mute";
+    if (el.btnRtSend) {
+      const canSendNow = state.rtPhase === "hearing" && state.rtSpeechChunks.length > 0 && !state.rtTranscribing;
+      el.btnRtSend.classList.toggle("hidden", !canSendNow);
+    }
 
     if (el.rtVoiceCaption) {
       if (state.rtCaption) {
@@ -2026,11 +2043,15 @@
         state.rtProcessor.onaudioprocess = null;
         state.rtProcessor.disconnect();
       }
+      if (state.rtZeroGain) {
+        state.rtZeroGain.disconnect();
+      }
       if (state.rtSource) {
         state.rtSource.disconnect();
       }
     } catch (_) {}
     state.rtProcessor = null;
+    state.rtZeroGain = null;
     state.rtSource = null;
 
     if (state.rtAudioCtx) {
@@ -2044,6 +2065,19 @@
       });
       state.rtStream = null;
     }
+  }
+
+  function flushRealtimeUtteranceNow() {
+    if (!state.rtActive || state.rtTranscribing || state.rtSpeechChunks.length === 0) return;
+    const sampleRate = state.rtAudioCtx ? state.rtAudioCtx.sampleRate : 16000;
+    const captured = state.rtSpeechChunks;
+    state.rtSpeechChunks = [];
+    state.rtSpeakingDetected = false;
+    state.rtVoicedMs = 0;
+    state.rtSilenceMs = 0;
+    state.rtUtteranceMs = 0;
+    state.rtUtterancePeakRms = 0;
+    dispatchRealtimeUtterance(captured, sampleRate);
   }
 
   async function dispatchRealtimeUtterance(chunks, sampleRate) {
@@ -2062,13 +2096,16 @@
       if (!state.rtActive) return;
 
       if (!resp.ok || !data.ok) {
-        el.composerVoiceStatus.textContent = data.error || "Local STT is not configured.";
+        const errMsg = data.error || "Local speech recognition (Whisper.cpp) is not ready.";
+        el.composerVoiceStatus.textContent = errMsg;
+        state.rtCaption = `STT issue: ${errMsg}`;
         setRealtimePhase("listening");
         return;
       }
 
       const transcript = String(data.text || "").trim();
       if (!transcript || transcript.length < 2) {
+        state.rtCaption = "Didn't catch clear speech — try speaking a bit closer or check your mic.";
         setRealtimePhase("listening");
         return;
       }
@@ -2078,10 +2115,11 @@
       await sendMessage(transcript);
     } catch (err) {
       el.composerVoiceStatus.textContent = `Voice turn error: ${err.message}`;
+      state.rtCaption = `Voice error: ${err.message}`;
       if (state.rtActive) setRealtimePhase("listening");
     } finally {
       state.rtTranscribing = false;
-      if (state.rtActive && !state.generating && !state.ttsPlaying) {
+      if (state.rtActive && !state.generating && !state.ttsPlaying && !state.ttsPending) {
         setRealtimePhase("listening");
       }
     }
@@ -2094,6 +2132,16 @@
     }
     stopBrowserAudio();
     triggerTtsWarmupIfReady();
+
+    // Pre-flight check so users immediately know if Whisper STT is disabled or missing a model
+    let sttWarning = "";
+    try {
+      const snap = state.status || (await apiJson("/api/status"));
+      const sttComp = (snap?.voice?.components || []).find((c) => c.name === "speech_to_text");
+      if (sttComp && !sttComp.ready) {
+        sttWarning = `Speech recognition is not ready (${sttComp.detail}). Enable Voice & STT or pick an installed Whisper model in Settings.`;
+      }
+    } catch (_) {}
 
     try {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -2109,28 +2157,36 @@
       });
       const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
       const ctx = new AudioContextCtor();
+      if (ctx.state === "suspended") {
+        await ctx.resume().catch(() => {});
+      }
       const src = ctx.createMediaStreamSource(stream);
       const proc = ctx.createScriptProcessor(2048, 1, 1);
+      // Silent sink keeps ScriptProcessorNode clocking without routing mic audio to speakers
+      const zeroGain = ctx.createGain();
+      zeroGain.gain.value = 0;
 
       state.rtActive = true;
       state.rtMuted = false;
-      state.rtNoiseFloor = 0.005;
+      state.rtNoiseFloor = 0.0035;
       state.rtPreRoll = [];
       state.rtSpeechChunks = [];
       state.rtSpeakingDetected = false;
       state.rtVoicedMs = 0;
       state.rtSilenceMs = 0;
       state.rtUtteranceMs = 0;
+      state.rtUtterancePeakRms = 0;
       state.rtBargeInMs = 0;
       state.rtTranscribing = false;
-      state.rtCaption = "";
+      state.rtCaption = sttWarning;
       state.rtCooldownUntil = Date.now() + 250;
 
       const PRE_ROLL_MAX_CHUNKS = Math.max(4, Math.ceil((ctx.sampleRate * 0.5) / 2048));
-      const ENDPOINT_SILENCE_MS = 1000;
-      const MIN_VOICED_MS = 220;
-      const MAX_UTTERANCE_MS = 16000;
-      const BARGE_IN_HOLD_MS = 260;
+      const SPEECH_ONSET_MS = 85;
+      const ENDPOINT_SILENCE_MS = 850;
+      const MIN_VOICED_MS = 120;
+      const MAX_UTTERANCE_MS = 15000;
+      const BARGE_IN_HOLD_MS = 320;
 
       stream.getAudioTracks().forEach((track) => {
         track.onended = () => {
@@ -2157,10 +2213,13 @@
         const rms = Math.sqrt(sumSq / Math.max(1, copy.length));
         updateRealtimeVoiceBars(rms);
 
-        // Barge-in detection while Jarvis is speaking or thinking
-        if (state.ttsPlaying || state.generating || state.rtTranscribing) {
-          if (state.rtTranscribing) return;
-          const bargeThreshold = Math.max(0.045, state.rtNoiseFloor * 4.2);
+        // Hold off while transcribing, generating, or waiting for first TTS audio; allow barge-in only while Jarvis is speaking
+        if (state.rtTranscribing || state.generating || state.ttsPending || state.ttsPlaying) {
+          if (!state.ttsPlaying) {
+            state.rtBargeInMs = 0;
+            return;
+          }
+          const bargeThreshold = Math.max(0.065, state.rtNoiseFloor * 5.0);
           if (rms >= bargeThreshold) {
             state.rtBargeInMs += frameMs;
             if (state.rtBargeInMs >= BARGE_IN_HOLD_MS) {
@@ -2175,11 +2234,11 @@
               state.rtVoicedMs = BARGE_IN_HOLD_MS;
               state.rtSilenceMs = 0;
               state.rtUtteranceMs = frameMs;
+              state.rtUtterancePeakRms = rms;
               setRealtimePhase("hearing");
             }
           } else {
             state.rtBargeInMs = 0;
-            // Keep a short pre-roll ready for immediate barge-in pickup
             state.rtPreRoll.push(copy);
             if (state.rtPreRoll.length > PRE_ROLL_MAX_CHUNKS) state.rtPreRoll.shift();
           }
@@ -2192,8 +2251,8 @@
           return;
         }
 
-        const speechThreshold = Math.max(0.011, state.rtNoiseFloor * 2.5);
-        const continueThreshold = Math.max(0.008, state.rtNoiseFloor * 1.9);
+        const speechThreshold = Math.max(0.007, state.rtNoiseFloor * 2.1);
+        const continueThreshold = Math.max(0.005, state.rtNoiseFloor * 1.6);
 
         if (!state.rtSpeakingDetected) {
           state.rtPreRoll.push(copy);
@@ -2201,52 +2260,71 @@
 
           if (rms >= speechThreshold) {
             state.rtVoicedMs += frameMs;
-            if (state.rtVoicedMs >= 130) {
+            if (state.rtVoicedMs >= SPEECH_ONSET_MS) {
               state.rtSpeakingDetected = true;
               state.rtSpeechChunks = state.rtPreRoll.slice();
               state.rtPreRoll = [];
               state.rtSilenceMs = 0;
               state.rtUtteranceMs = state.rtSpeechChunks.length * frameMs;
+              state.rtUtterancePeakRms = rms;
               setRealtimePhase("hearing");
             }
           } else {
             state.rtVoicedMs = Math.max(0, state.rtVoicedMs - frameMs);
-            // Smoothly adapt ambient room/fan noise floor during silence
-            state.rtNoiseFloor = Math.min(0.03, Math.max(0.002, state.rtNoiseFloor * 0.94 + rms * 0.06));
+            // Adapt noise floor only on true background frames so quiet speech never inflates the threshold
+            if (rms < speechThreshold * 0.7) {
+              state.rtNoiseFloor = Math.min(0.015, Math.max(0.0015, state.rtNoiseFloor * 0.96 + rms * 0.04));
+            }
           }
         } else {
           state.rtSpeechChunks.push(copy);
           state.rtUtteranceMs += frameMs;
-          if (rms >= continueThreshold) {
+          if (rms > state.rtUtterancePeakRms) {
+            state.rtUtterancePeakRms = rms;
+          }
+          // Count relative drop below 22% of utterance peak as silence too, so steady fan noise doesn't block endpointing
+          const dynamicContinueThreshold = Math.max(continueThreshold, state.rtUtterancePeakRms * 0.22);
+          if (rms >= dynamicContinueThreshold) {
             state.rtVoicedMs += frameMs;
             state.rtSilenceMs = 0;
           } else {
             state.rtSilenceMs += frameMs;
           }
 
-          if (
-            (state.rtSilenceMs >= ENDPOINT_SILENCE_MS && state.rtVoicedMs >= MIN_VOICED_MS) ||
-            state.rtUtteranceMs >= MAX_UTTERANCE_MS
-          ) {
-            const captured = state.rtSpeechChunks;
+          if (state.rtSilenceMs >= ENDPOINT_SILENCE_MS && state.rtVoicedMs < MIN_VOICED_MS) {
+            // Brief click/noise burst — reset back to listening instead of getting stuck for 15s
             state.rtSpeechChunks = [];
             state.rtSpeakingDetected = false;
             state.rtVoicedMs = 0;
             state.rtSilenceMs = 0;
             state.rtUtteranceMs = 0;
-            dispatchRealtimeUtterance(captured, ctx.sampleRate);
+            state.rtUtterancePeakRms = 0;
+            setRealtimePhase("listening");
+            return;
+          }
+
+          if (
+            (state.rtSilenceMs >= ENDPOINT_SILENCE_MS && state.rtVoicedMs >= MIN_VOICED_MS) ||
+            state.rtUtteranceMs >= MAX_UTTERANCE_MS
+          ) {
+            flushRealtimeUtteranceNow();
           }
         }
       };
 
       src.connect(proc);
-      proc.connect(ctx.destination);
+      proc.connect(zeroGain);
+      zeroGain.connect(ctx.destination);
 
       state.rtStream = stream;
       state.rtAudioCtx = ctx;
       state.rtSource = src;
       state.rtProcessor = proc;
+      state.rtZeroGain = zeroGain;
 
+      if (sttWarning) {
+        el.composerVoiceStatus.textContent = sttWarning;
+      }
       setRealtimePhase("listening");
     } catch (err) {
       state.rtActive = false;
@@ -2263,6 +2341,7 @@
     state.rtSpeakingDetected = false;
     state.rtSpeechChunks = [];
     state.rtPreRoll = [];
+    state.rtUtterancePeakRms = 0;
     state.rtCaption = "";
     stopBrowserAudio();
     await releaseRealtimeAudio();
@@ -2278,6 +2357,7 @@
       state.rtSpeechChunks = [];
       state.rtVoicedMs = 0;
       state.rtSilenceMs = 0;
+      state.rtUtterancePeakRms = 0;
     }
     updateRealtimeVoiceUI();
   }
@@ -2892,6 +2972,7 @@
     el.btnSend.onclick = () => sendMessage();
     el.btnStopGen.onclick = () => stopGeneration();
     if (el.btnLiveVoice) el.btnLiveVoice.onclick = () => toggleRealtimeVoice();
+    if (el.btnRtSend) el.btnRtSend.onclick = () => flushRealtimeUtteranceNow();
     if (el.btnRtMute) el.btnRtMute.onclick = () => toggleRealtimeMute();
     if (el.btnRtStop) el.btnRtStop.onclick = () => stopRealtimeVoice();
     el.btnMic.onclick = () => togglePushToTalk();

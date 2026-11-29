@@ -17,6 +17,8 @@ from agents.desktop.spotify_controller import SpotifyController
 from agents.files.file_tools import FileAgentPlugin
 from agents.system.system_tools import SystemAgentPlugin
 from agents.utilities.utility_tools import UtilitiesAgentPlugin
+from agents.web.browser_dom_tools import BrowserDOMAgentPlugin
+from agents.web.chrome_dom_controller import ChromeDOMController
 from agents.web.search_tools import WebSearchAgentPlugin
 from mcp.tool_executor import ToolExecutionResult, ToolExecutor
 from mcp.tool_registry import ToolDefinition, ToolRegistry
@@ -46,6 +48,7 @@ class MCPManager:
         internet_search_enabled: bool = True,
         spotify_controller: SpotifyController | None = None,
         favourite_playlist_provider: Callable[[], str] | None = None,
+        chrome_controller: ChromeDOMController | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._logger = logger or logging.getLogger("jarvis.mcp")
@@ -55,7 +58,12 @@ class MCPManager:
         self._approved_directories = list(approved_directories or [default_workspace])
         self._spotify_controller = spotify_controller
         self._favourite_playlist_provider = favourite_playlist_provider
+        self._chrome_controller = chrome_controller or ChromeDOMController(
+            managed_profile_dir=self._project_root / "data" / "chrome_dom_profile",
+            logger=self._logger,
+        )
         self.desktop_plugin: DesktopAgentPlugin | None = None
+        self.browser_plugin = BrowserDOMAgentPlugin(controller=self._chrome_controller)
         self.web_plugin = WebSearchAgentPlugin(enabled=internet_search_enabled)
         self.utilities_plugin = UtilitiesAgentPlugin(
             project_root=self._project_root,
@@ -98,6 +106,7 @@ class MCPManager:
                 default_workspace=default_workspace,
             ),
             self.web_plugin,
+            self.browser_plugin,
             self.utilities_plugin,
         ]
 
@@ -165,6 +174,7 @@ class MCPManager:
         self.executor.clear_cache()
 
     def shutdown(self) -> None:
+        self.browser_plugin.close()
         self.web_plugin.close()
         self.executor.shutdown()
 
